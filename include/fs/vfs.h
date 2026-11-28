@@ -90,6 +90,12 @@ struct vfs_fs_ops {
         const char *path,
         unsigned size
     );
+
+    int (*rename)(
+        void *context,
+        const char *old_path,
+        const char *new_path
+    );
 };
 
 #ifdef __cplusplus
@@ -112,6 +118,10 @@ unsigned vfs_mount_count(void);
 int vfs_create(const char *path);
 int vfs_mkdir(const char *path);
 int vfs_remove(const char *path);
+int vfs_rename(const char *old_path, const char *new_path);
+
+int vfs_copy(const char *source, const char *destination);
+int vfs_move(const char *source, const char *destination);
 
 int vfs_write(
     const char *path,

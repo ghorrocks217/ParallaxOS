@@ -1,7 +1,19 @@
-
 #include "fs/vfs.h"
 #include "fs/ramfs.h"
 #include "fs/fat16.h"
+
+/* Forward declarations for filesystem rename adapters. */
+static int ramfs_driver_rename(
+    void *context,
+    const char *old_path,
+    const char *new_path
+);
+
+static int fat16_driver_rename(
+    void *context,
+    const char *old_path,
+    const char *new_path
+);
 
 /* Maximum number of simultaneously mounted filesystems. */
 struct VfsMount {
@@ -186,7 +198,8 @@ static const vfs_fs_ops ramfs_operations = {
     ramfs_driver_stat,
     ramfs_driver_read_at,
     ramfs_driver_write_at,
-    ramfs_driver_truncate
+    ramfs_driver_truncate,
+    ramfs_driver_rename
 };
 
 /* FAT16 */
@@ -277,7 +290,8 @@ static const vfs_fs_ops fat16_operations = {
     fat16_driver_stat,
     fat16_driver_read_at,
     fat16_driver_write_at,
-    fat16_driver_truncate
+    fat16_driver_truncate,
+    fat16_driver_rename
 };
 
 /* ---------------------------------------------------------
@@ -325,11 +339,13 @@ int vfs_mount(
     return 0;
 }
 
+static int mount_has_open_files(const char *mount_path);
+
 int vfs_unmount(const char *mount_path) {
     if (!mount_path)
         return 0;
 
-    /* Keep the root filesystem mounted. */
+    /* Never allow the root filesystem to be unmounted. */
     if (str_equal(mount_path, "/"))
         return 0;
 
@@ -337,6 +353,10 @@ int vfs_unmount(const char *mount_path) {
         if (!mounts[i].used ||
             !str_equal(mounts[i].path, mount_path))
             continue;
+
+        /* Refuse to unmount a filesystem with open files. */
+        if (mount_has_open_files(mount_path))
+            return 0;
 
         mounts[i].used = 0;
         mounts[i].path[0] = '\0';
@@ -364,6 +384,31 @@ struct ResolvedPath {
     VfsMount *mount;
     const char *relative_path;
 };
+
+static int resolve_path(
+    const char *path,
+    ResolvedPath *result
+);
+
+static int mount_has_open_files(const char *mount_path) {
+    if (!mount_path)
+        return 0;
+
+    for (unsigned i = 0; i < VFS_MAX_FDS; ++i) {
+        if (!file_descriptors[i].used)
+            continue;
+
+        ResolvedPath resolved;
+
+        if (!resolve_path(file_descriptors[i].path, &resolved))
+            continue;
+
+        if (str_equal(resolved.mount->path, mount_path))
+            return 1;
+    }
+
+    return 0;
+}
 
 /*
  * Select the longest matching mount prefix.
@@ -960,4 +1005,155 @@ int vfs_stat(
         type,
         size
     );
+}
+
+static int ramfs_driver_rename(
+    void *,
+    const char *old_path,
+    const char *new_path
+) {
+    return ramfs_rename(old_path, new_path);
+}
+
+static int fat16_driver_rename(
+    void *,
+    const char *old_path,
+    const char *new_path
+) {
+    return fat16_rename(old_path, new_path);
+}
+
+int vfs_rename(
+    const char *old_path,
+    const char *new_path
+) {
+    if (!old_path || !new_path ||
+        str_equal(old_path, new_path))
+        return 0;
+
+    ResolvedPath old_resolved;
+    ResolvedPath new_resolved;
+
+    if (!resolve_path(old_path, &old_resolved) ||
+        !resolve_path(new_path, &new_resolved))
+        return 0;
+
+    /* A driver rename cannot cross filesystem boundaries. */
+    if (old_resolved.mount != new_resolved.mount)
+        return 0;
+
+    if (!old_resolved.mount->ops->rename)
+        return 0;
+
+    if (vfs_exists(new_path))
+        return 0;
+
+    return old_resolved.mount->ops->rename(
+        old_resolved.mount->context,
+        old_resolved.relative_path,
+        new_resolved.relative_path
+    );
+}
+
+int vfs_copy(
+    const char *source,
+    const char *destination
+) {
+    if (!source || !destination ||
+        str_equal(source, destination))
+        return 0;
+
+    unsigned type;
+    unsigned size;
+
+    if (!vfs_stat(source, &type, &size) ||
+        type != VFS_FILE)
+        return 0;
+
+    if (vfs_exists(destination))
+        return 0;
+
+    if (!vfs_create(destination))
+        return 0;
+
+    char buffer[512];
+    unsigned offset = 0;
+
+    while (offset < size) {
+        unsigned amount = size - offset;
+
+        if (amount > sizeof(buffer))
+            amount = sizeof(buffer);
+
+        int read_count = vfs_read_at(
+            source,
+            offset,
+            buffer,
+            amount
+        );
+
+        if (read_count <= 0) {
+            vfs_remove(destination);
+            return 0;
+        }
+
+        unsigned written = 0;
+
+        while (written < (unsigned)read_count) {
+            int result = vfs_write_at(
+                destination,
+                offset + written,
+                buffer + written,
+                (unsigned)read_count - written
+            );
+
+            if (result <= 0) {
+                vfs_remove(destination);
+                return 0;
+            }
+
+            written += (unsigned)result;
+        }
+
+        offset += (unsigned)read_count;
+    }
+
+    return 1;
+}
+
+int vfs_move(
+    const char *source,
+    const char *destination
+) {
+    if (!source || !destination ||
+        str_equal(source, destination))
+        return 0;
+
+    ResolvedPath old_resolved;
+    ResolvedPath new_resolved;
+
+    if (!resolve_path(source, &old_resolved) ||
+        !resolve_path(destination, &new_resolved))
+        return 0;
+
+    if (vfs_exists(destination))
+        return 0;
+
+    /* Same filesystem: use its rename implementation. */
+    if (old_resolved.mount == new_resolved.mount)
+        return vfs_rename(source, destination);
+
+    /*
+     * Cross-filesystem move is copy followed by removal.
+     * It is not an atomic operation.
+     */
+    if (!vfs_copy(source, destination))
+        return 0;
+
+    if (!vfs_remove(source)) {
+        vfs_remove(destination);
+        return 0;
+    }
+
+    return 1;
 }

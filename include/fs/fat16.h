@@ -24,6 +24,7 @@ extern "C" {
 int fat16_mount(unsigned device);
 int fat16_is_mounted(void);
 int fat16_get_info(struct fat16_info *info);
+int fat16_rename(const char *old_path, const char *new_path);
 
 int fat16_list(
     const char *path,

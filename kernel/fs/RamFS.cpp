@@ -550,3 +550,114 @@ int ramfs_stat(
 
     return 1;
 }
+
+int ramfs_rename(
+    const char *old_path,
+    const char *new_path
+) {
+    if (!path_valid(old_path) ||
+        !path_valid(new_path) ||
+        str_equal(old_path, "/") ||
+        str_equal(new_path, "/") ||
+        str_equal(old_path, new_path))
+        return 0;
+
+    int source = find_node(old_path);
+
+    if (source < 0 || find_node(new_path) >= 0)
+        return 0;
+
+    if (!parent_exists(new_path))
+        return 0;
+
+    RamNode *node = &nodes[source];
+
+    if (node->type == VFS_DIRECTORY &&
+        is_child_of(old_path, new_path))
+        return 0;
+
+    unsigned old_length = str_length(old_path);
+    unsigned new_length = str_length(new_path);
+
+    /*
+     * Validate every affected path before changing any node.
+     * This prevents a partial directory rename.
+     */
+    for (unsigned i = 0; i < RAMFS_MAX_NODES; ++i) {
+        if (!nodes[i].used)
+            continue;
+
+        int affected =
+            (int)i == source ||
+            is_child_of(old_path, nodes[i].path);
+
+        if (!affected)
+            continue;
+
+        unsigned suffix_length =
+            str_length(nodes[i].path) - old_length;
+
+        if (new_length + suffix_length >= VFS_PATH_MAX)
+            return 0;
+
+        char candidate[VFS_PATH_MAX];
+
+        str_copy(candidate, new_path, sizeof(candidate));
+
+        unsigned pos = new_length;
+
+        for (unsigned j = 0; j < suffix_length; ++j)
+            candidate[pos++] = nodes[i].path[old_length + j];
+
+        candidate[pos] = '\0';
+
+        for (unsigned j = 0; j < RAMFS_MAX_NODES; ++j) {
+            if (!nodes[j].used)
+                continue;
+
+            int other_affected =
+                (int)j == source ||
+                is_child_of(old_path, nodes[j].path);
+
+            if (other_affected)
+                continue;
+
+            if (str_equal(candidate, nodes[j].path))
+                return 0;
+        }
+    }
+
+    /*
+     * All checks passed. Update the source and its descendants.
+     */
+    for (unsigned i = 0; i < RAMFS_MAX_NODES; ++i) {
+        if (!nodes[i].used)
+            continue;
+
+        if ((int)i != source &&
+            !is_child_of(old_path, nodes[i].path))
+            continue;
+
+        char candidate[VFS_PATH_MAX];
+
+        str_copy(candidate, new_path, sizeof(candidate));
+
+        unsigned pos = new_length;
+
+        for (unsigned j = old_length;
+             nodes[i].path[j];
+             ++j) {
+            candidate[pos++] = nodes[i].path[j];
+        }
+
+        candidate[pos] = '\0';
+
+        str_copy(
+            nodes[i].path,
+            candidate,
+            sizeof(nodes[i].path)
+        );
+    }
+
+    return 1;
+}

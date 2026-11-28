@@ -57,6 +57,7 @@ int ramfs_stat(
 
 int ramfs_exists(const char *path);
 int ramfs_is_directory(const char *path);
+int ramfs_rename(const char *old_path, const char *new_path);
 
 #ifdef __cplusplus
 }

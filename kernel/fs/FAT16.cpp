@@ -1666,18 +1666,30 @@ static int fat16_extend_chain(
  * The original chain is detached from the new chain before
  * the newly allocated clusters are released.
  */
-static void fat16_rollback_extension(
+static int fat16_rollback_extension(
     unsigned original_first,
     unsigned original_last,
     unsigned new_chain
 ) {
     if (!new_chain)
-        return;
+        return 1;
 
-    if (original_first && valid_cluster(original_last))
-        write_fat_entry(original_last, 0xFFFF);
+    /*
+     * If the new chain was attached to an existing chain,
+     * detach it before freeing anything.
+     *
+     * If detaching fails, retain the new clusters. Leaking
+     * space is preferable to corrupting the original file.
+     */
+    if (original_first != 0) {
+        if (!valid_cluster(original_last))
+            return 0;
 
-    free_cluster_chain(new_chain);
+        if (!write_fat_entry(original_last, 0xFFFF))
+            return 0;
+    }
+
+    return free_cluster_chain(new_chain);
 }
 
 /*
@@ -2064,6 +2076,10 @@ extern "C" int fat16_truncate(
 
     /*
      * Shrinking the file.
+     *
+     * Update the directory entry before detaching or freeing
+     * clusters. If the metadata update fails, the old chain
+     * remains intact.
      */
     if (required_clusters > existing_count)
         return 0;
@@ -2089,30 +2105,34 @@ extern "C" int fat16_truncate(
         keep_last = cluster;
 
         unsigned next;
-        int result = next_cluster(keep_last, &next);
-
-        if (result != 1)
+        if (next_cluster(keep_last, &next) != 1)
             return 0;
 
         release_chain = next;
-
-        if (!write_fat_entry(keep_last, 0xFFFF))
-            return 0;
     }
 
     if (!fat16_update_file_entry(
             entry_lba,
             entry_offset,
             first_cluster,
-            new_size)) {
-        /*
-         * Restore the original chain if the directory update fails.
-         */
-        if (release_chain && keep_last)
-            link_clusters(keep_last, release_chain);
-
+            new_size))
         return 0;
+
+    /*
+     * The file now references only the retained portion.
+     * Failure to detach or reclaim the tail may leak space,
+     * but does not invalidate the shortened file.
+     */
+    if (release_chain) {
+        if (keep_last) {
+            if (!write_fat_entry(keep_last, 0xFFFF))
+                return 0;
+        }
+
+        return free_cluster_chain(release_chain);
     }
+
+    return 1;
 
     /*
      * The directory entry now describes the smaller file.
@@ -2669,4 +2689,124 @@ extern "C" int fat16_write(
         free_cluster_chain(old_first);
 
     return 1;
+}
+
+extern "C" int fat16_rename(
+    const char *old_path,
+    const char *new_path
+) {
+    if (!fs.mounted || !old_path || !new_path)
+        return 0;
+
+    unsigned old_length = string_length(old_path);
+    unsigned new_length = string_length(new_path);
+
+    if (old_length < 2 ||
+        new_length < 2 ||
+        old_length >= VFS_PATH_MAX ||
+        new_length >= VFS_PATH_MAX)
+        return 0;
+
+    unsigned old_split = old_length;
+    unsigned new_split = new_length;
+
+    while (old_split > 0 && old_path[old_split - 1] != '/')
+        --old_split;
+
+    while (new_split > 0 && new_path[new_split - 1] != '/')
+        --new_split;
+
+    if (!old_split || !new_split ||
+        old_split >= old_length ||
+        new_split >= new_length)
+        return 0;
+
+    char old_parent[VFS_PATH_MAX];
+    char new_parent[VFS_PATH_MAX];
+
+    unsigned old_parent_length = old_split == 1
+        ? 1 : old_split - 1;
+
+    unsigned new_parent_length = new_split == 1
+        ? 1 : new_split - 1;
+
+    for (unsigned i = 0; i < old_parent_length; ++i)
+        old_parent[i] = old_path[i];
+
+    old_parent[old_parent_length] = '\0';
+
+    for (unsigned i = 0; i < new_parent_length; ++i)
+        new_parent[i] = new_path[i];
+
+    new_parent[new_parent_length] = '\0';
+
+    if (!string_equal_ci(old_parent, new_parent))
+        return 0;
+
+    if (!directory_is_writable(old_parent))
+        return 0;
+
+    char new_name[13];
+    unsigned name_length = new_length - new_split;
+
+    if (name_length > 12)
+        return 0;
+
+    for (unsigned i = 0; i < name_length; ++i)
+        new_name[i] = new_path[new_split + i];
+
+    new_name[name_length] = '\0';
+
+    unsigned char new_short_name[11];
+
+    if (!make_short_name(new_name, new_short_name))
+        return 0;
+
+    unsigned parent_cluster;
+    unsigned entry_lba;
+    unsigned entry_offset;
+    unsigned char entry[FAT16_ENTRY_SIZE];
+
+    if (!resolve_file(
+            old_path,
+            &parent_cluster,
+            entry,
+            &entry_lba,
+            &entry_offset))
+        return 0;
+
+    unsigned char existing[FAT16_ENTRY_SIZE];
+
+    int duplicate = find_entry(
+        parent_cluster,
+        new_short_name,
+        existing,
+        0,
+        0
+    );
+
+    if (duplicate < 0)
+        return 0;
+
+    if (duplicate == 1) {
+        int same_entry = 1;
+
+        for (unsigned i = 0; i < 11; ++i) {
+            if (entry[i] != new_short_name[i]) {
+                same_entry = 0;
+                break;
+            }
+        }
+
+        if (!same_entry)
+            return 0;
+    }
+
+    if (!read_sector(entry_lba, sector_buffer))
+        return 0;
+
+    for (unsigned i = 0; i < 11; ++i)
+        sector_buffer[entry_offset + i] = new_short_name[i];
+
+    return write_sector(entry_lba, sector_buffer);
 }
