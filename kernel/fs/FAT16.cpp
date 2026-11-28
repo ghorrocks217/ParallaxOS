@@ -1551,6 +1551,580 @@ extern "C" int fat16_read_at(
     return (int)copied;
 }
 
+/*
+ * Count a file's cluster chain and find its final cluster.
+ *
+ * An empty file has a first cluster of zero.
+ * Returns 1 on success, 0 on corruption or I/O failure.
+ */
+static int fat16_count_chain(
+    unsigned first_cluster,
+    unsigned *count,
+    unsigned *last_cluster
+) {
+    if (!count || !last_cluster)
+        return 0;
+
+    *count = 0;
+    *last_cluster = 0;
+
+    if (first_cluster == 0)
+        return 1;
+
+    if (!valid_cluster(first_cluster))
+        return 0;
+
+    if (validate_cluster_chain(first_cluster) != 0)
+        return 0;
+
+    unsigned cluster = first_cluster;
+
+    for (unsigned i = 0; i < fs.cluster_count; ++i) {
+        ++(*count);
+        *last_cluster = cluster;
+
+        unsigned next;
+        int result = next_cluster(cluster, &next);
+
+        if (result == 2)
+            return 1;
+
+        if (result != 1)
+            return 0;
+
+        cluster = next;
+    }
+
+    return 0;
+}
+
+/*
+ * Allocate enough additional clusters to reach required_count.
+ *
+ * The new chain is attached to the existing chain only after
+ * all requested clusters have been allocated.
+ */
+static int fat16_extend_chain(
+    unsigned *first_cluster,
+    unsigned existing_count,
+    unsigned last_cluster,
+    unsigned required_count,
+    unsigned *new_chain_start
+) {
+    if (!first_cluster || !new_chain_start)
+        return 0;
+
+    *new_chain_start = 0;
+
+    if (required_count <= existing_count)
+        return 1;
+
+    unsigned additional = required_count - existing_count;
+    unsigned new_first = 0;
+    unsigned new_last = 0;
+
+    for (unsigned i = 0; i < additional; ++i) {
+        unsigned allocated;
+
+        if (!allocate_cluster(&allocated)) {
+            if (new_first)
+                free_cluster_chain(new_first);
+
+            return 0;
+        }
+
+        if (!new_first) {
+            new_first = allocated;
+            new_last = allocated;
+        } else {
+            if (!link_clusters(new_last, allocated)) {
+                write_fat_entry(allocated, 0);
+                free_cluster_chain(new_first);
+                return 0;
+            }
+
+            new_last = allocated;
+        }
+    }
+
+    if (existing_count != 0) {
+        if (!link_clusters(last_cluster, new_first)) {
+            free_cluster_chain(new_first);
+            return 0;
+        }
+    } else {
+        *first_cluster = new_first;
+    }
+
+    *new_chain_start = new_first;
+    return 1;
+}
+
+/*
+ * Roll back clusters added by fat16_extend_chain().
+ *
+ * The original chain is detached from the new chain before
+ * the newly allocated clusters are released.
+ */
+static void fat16_rollback_extension(
+    unsigned original_first,
+    unsigned original_last,
+    unsigned new_chain
+) {
+    if (!new_chain)
+        return;
+
+    if (original_first && valid_cluster(original_last))
+        write_fat_entry(original_last, 0xFFFF);
+
+    free_cluster_chain(new_chain);
+}
+
+/*
+ * Write or zero a range inside an already allocated cluster chain.
+ *
+ * This handles unaligned offsets and writes spanning sectors
+ * and clusters. Existing sector contents outside the requested
+ * range are preserved.
+ */
+static int fat16_write_chain_range(
+    unsigned first_cluster,
+    unsigned offset,
+    const char *data,
+    unsigned size,
+    int zero_fill
+) {
+    if (!size)
+        return 1;
+
+    if (!valid_cluster(first_cluster))
+        return 0;
+
+    if (!zero_fill && !data)
+        return 0;
+
+    unsigned cluster_bytes =
+        fs.sectors_per_cluster * FAT16_SECTOR_SIZE;
+
+    unsigned cluster = first_cluster;
+    unsigned position = offset;
+
+    unsigned skip_clusters = position / cluster_bytes;
+    position %= cluster_bytes;
+
+    for (unsigned i = 0; i < skip_clusters; ++i) {
+        unsigned next;
+
+        if (next_cluster(cluster, &next) != 1)
+            return 0;
+
+        cluster = next;
+    }
+
+    unsigned written = 0;
+
+    while (written < size) {
+        unsigned sector_in_cluster =
+            position / FAT16_SECTOR_SIZE;
+
+        unsigned sector_offset =
+            position % FAT16_SECTOR_SIZE;
+
+        unsigned amount =
+            FAT16_SECTOR_SIZE - sector_offset;
+
+        unsigned cluster_remaining =
+            cluster_bytes - position;
+
+        if (amount > cluster_remaining)
+            amount = cluster_remaining;
+
+        if (amount > size - written)
+            amount = size - written;
+
+        unsigned lba =
+            cluster_to_sector(cluster) + sector_in_cluster;
+
+        if (!read_sector(lba, sector_buffer))
+            return 0;
+
+        for (unsigned i = 0; i < amount; ++i) {
+            sector_buffer[sector_offset + i] = zero_fill
+                ? 0
+                : (unsigned char)data[written + i];
+        }
+
+        if (!write_sector(lba, sector_buffer))
+            return 0;
+
+        written += amount;
+        position += amount;
+
+        if (written >= size)
+            break;
+
+        if (position >= cluster_bytes) {
+            unsigned next;
+
+            if (next_cluster(cluster, &next) != 1)
+                return 0;
+
+            cluster = next;
+            position = 0;
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * Update a file's first cluster and size in its directory entry.
+ */
+static int fat16_update_file_entry(
+    unsigned entry_lba,
+    unsigned entry_offset,
+    unsigned first_cluster,
+    unsigned size
+) {
+    if (entry_offset > FAT16_SECTOR_SIZE - FAT16_ENTRY_SIZE)
+        return 0;
+
+    if (!read_sector(entry_lba, sector_buffer))
+        return 0;
+
+    sector_buffer[entry_offset + 20] = 0;
+    sector_buffer[entry_offset + 21] = 0;
+
+    sector_buffer[entry_offset + 26] =
+        (unsigned char)first_cluster;
+
+    sector_buffer[entry_offset + 27] =
+        (unsigned char)(first_cluster >> 8);
+
+    sector_buffer[entry_offset + 28] =
+        (unsigned char)size;
+
+    sector_buffer[entry_offset + 29] =
+        (unsigned char)(size >> 8);
+
+    sector_buffer[entry_offset + 30] =
+        (unsigned char)(size >> 16);
+
+    sector_buffer[entry_offset + 31] =
+        (unsigned char)(size >> 24);
+
+    return write_sector(entry_lba, sector_buffer);
+}
+
+/*
+ * Write bytes at an arbitrary file offset.
+ *
+ * Supports:
+ * - Writes across sector boundaries.
+ * - Writes across cluster boundaries.
+ * - Writes beyond EOF.
+ * - Zero-filled sparse gaps.
+ * - Cluster allocation.
+ *
+ * Returns the number of bytes written, or -1 on failure.
+ */
+extern "C" int fat16_write_at(
+    const char *path,
+    unsigned offset,
+    const char *buffer,
+    unsigned size
+) {
+    if (!fs.mounted || !path || (!buffer && size))
+        return -1;
+
+    if (size == 0)
+        return 0;
+
+    if (size > 0x7FFFFFFFu ||
+        offset > 0x7FFFFFFFu - size)
+        return -1;
+
+    unsigned parent_cluster;
+    unsigned entry_lba;
+    unsigned entry_offset;
+    unsigned char entry[FAT16_ENTRY_SIZE];
+
+    if (!resolve_file(
+            path,
+            &parent_cluster,
+            entry,
+            &entry_lba,
+            &entry_offset))
+        return -1;
+
+    if (entry[11] & (
+            FAT16_ATTR_READ_ONLY |
+            FAT16_ATTR_DIRECTORY |
+            FAT16_ATTR_VOLUME))
+        return -1;
+
+    unsigned old_size = read32(entry + 28);
+    unsigned end = offset + size;
+    unsigned new_size = end > old_size ? end : old_size;
+
+    unsigned cluster_bytes =
+        fs.sectors_per_cluster * FAT16_SECTOR_SIZE;
+
+    unsigned required_clusters =
+        new_size / cluster_bytes +
+        (new_size % cluster_bytes != 0);
+
+    if (required_clusters > fs.cluster_count)
+        return -1;
+
+    unsigned first_cluster =
+        ((unsigned)read16(entry + 20) << 16) |
+        read16(entry + 26);
+
+    if (old_size != 0 && !valid_cluster(first_cluster))
+        return -1;
+
+    unsigned original_first = first_cluster;
+    unsigned existing_count;
+    unsigned last_cluster;
+
+    if (!fat16_count_chain(
+            first_cluster,
+            &existing_count,
+            &last_cluster))
+        return -1;
+
+    unsigned new_chain = 0;
+
+    if (!fat16_extend_chain(
+            &first_cluster,
+            existing_count,
+            last_cluster,
+            required_clusters,
+            &new_chain))
+        return -1;
+
+    /*
+     * A write past EOF must zero the gap between the old EOF
+     * and the requested offset.
+     */
+    if (offset > old_size) {
+        if (!fat16_write_chain_range(
+                first_cluster,
+                old_size,
+                0,
+                offset - old_size,
+                1)) {
+            fat16_rollback_extension(
+                original_first,
+                last_cluster,
+                new_chain
+            );
+            return -1;
+        }
+    }
+
+    if (!fat16_write_chain_range(
+            first_cluster,
+            offset,
+            buffer,
+            size,
+            0)) {
+        fat16_rollback_extension(
+            original_first,
+            last_cluster,
+            new_chain
+        );
+        return -1;
+    }
+
+    if (!fat16_update_file_entry(
+            entry_lba,
+            entry_offset,
+            first_cluster,
+            new_size)) {
+        fat16_rollback_extension(
+            original_first,
+            last_cluster,
+            new_chain
+        );
+        return -1;
+    }
+
+    return (int)size;
+}
+
+/*
+ * Change a file's size.
+ *
+ * Growing a file zero-fills the newly exposed range.
+ * Shrinking a file releases clusters no longer needed.
+ */
+extern "C" int fat16_truncate(
+    const char *path,
+    unsigned new_size
+) {
+    if (!fs.mounted || !path || new_size > 0x7FFFFFFFu)
+        return 0;
+
+    unsigned parent_cluster;
+    unsigned entry_lba;
+    unsigned entry_offset;
+    unsigned char entry[FAT16_ENTRY_SIZE];
+
+    if (!resolve_file(
+            path,
+            &parent_cluster,
+            entry,
+            &entry_lba,
+            &entry_offset))
+        return 0;
+
+    if (entry[11] & (
+            FAT16_ATTR_READ_ONLY |
+            FAT16_ATTR_DIRECTORY |
+            FAT16_ATTR_VOLUME))
+        return 0;
+
+    unsigned old_size = read32(entry + 28);
+
+    if (old_size == new_size)
+        return 1;
+
+    unsigned first_cluster =
+        ((unsigned)read16(entry + 20) << 16) |
+        read16(entry + 26);
+
+    unsigned cluster_bytes =
+        fs.sectors_per_cluster * FAT16_SECTOR_SIZE;
+
+    unsigned required_clusters =
+        new_size / cluster_bytes +
+        (new_size % cluster_bytes != 0);
+
+    if (required_clusters > fs.cluster_count)
+        return 0;
+
+    unsigned existing_count;
+    unsigned last_cluster;
+
+    if (!fat16_count_chain(
+            first_cluster,
+            &existing_count,
+            &last_cluster))
+        return 0;
+
+    if (old_size != 0 && first_cluster == 0)
+        return 0;
+
+    /*
+     * Growing the file.
+     */
+    if (new_size > old_size) {
+        unsigned original_first = first_cluster;
+        unsigned new_chain = 0;
+
+        if (!fat16_extend_chain(
+                &first_cluster,
+                existing_count,
+                last_cluster,
+                required_clusters,
+                &new_chain))
+            return 0;
+
+        if (!fat16_write_chain_range(
+                first_cluster,
+                old_size,
+                0,
+                new_size - old_size,
+                1)) {
+            fat16_rollback_extension(
+                original_first,
+                last_cluster,
+                new_chain
+            );
+            return 0;
+        }
+
+        if (!fat16_update_file_entry(
+                entry_lba,
+                entry_offset,
+                first_cluster,
+                new_size)) {
+            fat16_rollback_extension(
+                original_first,
+                last_cluster,
+                new_chain
+            );
+            return 0;
+        }
+
+        return 1;
+    }
+
+    /*
+     * Shrinking the file.
+     */
+    if (required_clusters > existing_count)
+        return 0;
+
+    unsigned release_chain = 0;
+    unsigned keep_last = 0;
+
+    if (required_clusters == 0) {
+        release_chain = first_cluster;
+        first_cluster = 0;
+    } else if (required_clusters < existing_count) {
+        unsigned cluster = first_cluster;
+
+        for (unsigned i = 1; i < required_clusters; ++i) {
+            unsigned next;
+
+            if (next_cluster(cluster, &next) != 1)
+                return 0;
+
+            cluster = next;
+        }
+
+        keep_last = cluster;
+
+        unsigned next;
+        int result = next_cluster(keep_last, &next);
+
+        if (result != 1)
+            return 0;
+
+        release_chain = next;
+
+        if (!write_fat_entry(keep_last, 0xFFFF))
+            return 0;
+    }
+
+    if (!fat16_update_file_entry(
+            entry_lba,
+            entry_offset,
+            first_cluster,
+            new_size)) {
+        /*
+         * Restore the original chain if the directory update fails.
+         */
+        if (release_chain && keep_last)
+            link_clusters(keep_last, release_chain);
+
+        return 0;
+    }
+
+    /*
+     * The directory entry now describes the smaller file.
+     * Failure to reclaim space may leak clusters, but cannot
+     * make the visible file point into the released chain.
+     */
+    if (release_chain)
+        return free_cluster_chain(release_chain);
+
+    return 1;
+}
+
 extern "C" int fat16_stat(
     const char *path,
     unsigned *type,
@@ -1983,227 +2557,11 @@ extern "C" int fat16_write(
     if (!fs.mounted || !path || (!data && size))
         return 0;
 
-    unsigned parent_cluster;
-    unsigned entry_lba;
-    unsigned entry_offset;
-    unsigned char entry[FAT16_ENTRY_SIZE];
-
-    if (!resolve_file(
-            path,
-            &parent_cluster,
-            entry,
-            &entry_lba,
-            &entry_offset))
+    if (!fat16_truncate(path, 0))
         return 0;
 
-    if (entry[11] & (FAT16_ATTR_READ_ONLY | FAT16_ATTR_DIRECTORY))
-        return 0;
-
-    unsigned first_cluster =
-        ((unsigned)read16(entry + 20) << 16) |
-        read16(entry + 26);
-
-    unsigned original_first_cluster = first_cluster;
-
-    unsigned cluster_bytes =
-        fs.sectors_per_cluster * FAT16_SECTOR_SIZE;
-
-    unsigned needed_clusters =
-        size / cluster_bytes +
-        (size % cluster_bytes != 0);
-
-    if (needed_clusters > fs.cluster_count)
-        return 0;
-
-    /*
-     * Count the existing cluster chain.
-     */
-    unsigned existing_clusters = 0;
-    unsigned last_existing = 0;
-
-    if (valid_cluster(first_cluster)) {
-        unsigned cluster = first_cluster;
-
-        while (existing_clusters < fs.cluster_count) {
-            ++existing_clusters;
-            last_existing = cluster;
-
-            unsigned next;
-            int result = next_cluster(cluster, &next);
-
-            if (result == 2)
-                break;
-
-            if (result != 1)
-                return 0;
-
-            cluster = next;
-        }
-
-        if (existing_clusters == fs.cluster_count) {
-            unsigned next;
-
-            if (next_cluster(last_existing, &next) == 1)
-                return 0;
-        }
-    } else if (first_cluster != 0) {
-        return 0;
-    }
-
-    /*
-     * Allocate the additional clusters as a separate chain.
-     */
-    unsigned additional_needed = 0;
-
-    if (needed_clusters > existing_clusters)
-        additional_needed = needed_clusters - existing_clusters;
-
-    unsigned new_chain = 0;
-    unsigned new_chain_tail = 0;
-
-    for (unsigned i = 0; i < additional_needed; ++i) {
-        unsigned allocated;
-
-        if (!allocate_cluster(&allocated)) {
-            if (new_chain)
-                free_cluster_chain(new_chain);
-
-            return 0;
-        }
-
-        if (!new_chain) {
-            new_chain = allocated;
-            new_chain_tail = allocated;
-        } else {
-            if (!link_clusters(new_chain_tail, allocated)) {
-                write_fat_entry(allocated, 0);
-                free_cluster_chain(new_chain);
-                return 0;
-            }
-
-            new_chain_tail = allocated;
-        }
-    }
-
-    /*
-     * Attach the new chain to the existing file.
-     */
-    if (new_chain) {
-        if (existing_clusters) {
-            if (!link_clusters(last_existing, new_chain)) {
-                free_cluster_chain(new_chain);
-                return 0;
-            }
-        } else {
-            first_cluster = new_chain;
-        }
-    }
-
-    /*
-     * Write file data.
-     */
-    unsigned written = 0;
-    unsigned cluster = first_cluster;
-
-    for (unsigned c = 0; c < needed_clusters; ++c) {
-        if (!valid_cluster(cluster))
-            return 0;
-
-        unsigned first_sector = cluster_to_sector(cluster);
-
-        for (unsigned s = 0;
-             s < fs.sectors_per_cluster && written < size;
-             ++s) {
-
-            unsigned amount = min_unsigned(
-                FAT16_SECTOR_SIZE,
-                size - written
-            );
-
-            for (unsigned i = 0; i < FAT16_SECTOR_SIZE; ++i) {
-                sector_buffer[i] = i < amount
-                    ? (unsigned char)data[written + i]
-                    : 0;
-            }
-
-            if (!write_sector(first_sector + s, sector_buffer))
-                return 0;
-
-            written += amount;
-        }
-
-        if (written >= size)
-            break;
-
-        unsigned next;
-
-        if (next_cluster(cluster, &next) != 1)
-            return 0;
-
-        cluster = next;
-    }
-
-    if (written != size)
-        return 0;
-
-    /*
-     * Update the directory entry.
-     */
-    if (!read_sector(entry_lba, sector_buffer))
-        return 0;
-
-    /*
-     * Zero-length files must not retain an allocated cluster chain.
-     */
     if (size == 0)
-        first_cluster = 0;
-
-    sector_buffer[entry_offset + 20] =
-        (unsigned char)(first_cluster >> 16);
-
-    sector_buffer[entry_offset + 21] =
-        (unsigned char)(first_cluster >> 24);
-
-    sector_buffer[entry_offset + 26] =
-        (unsigned char)first_cluster;
-
-    sector_buffer[entry_offset + 27] =
-        (unsigned char)(first_cluster >> 8);
-
-    sector_buffer[entry_offset + 28] =
-        (unsigned char)size;
-
-    sector_buffer[entry_offset + 29] =
-        (unsigned char)(size >> 8);
-
-    sector_buffer[entry_offset + 30] =
-        (unsigned char)(size >> 16);
-
-    sector_buffer[entry_offset + 31] =
-        (unsigned char)(size >> 24);
-
-    if (!write_sector(entry_lba, sector_buffer))
-        return 0;
-
-    /*
-     * Reclaim clusters that are no longer needed.
-     *
-     * Directory metadata is updated first. If reclamation fails,
-     * the file remains valid, although disk space may be leaked.
-     */
-    if (size == 0) {
-        if (valid_cluster(original_first_cluster))
-            return free_cluster_chain(original_first_cluster);
-
         return 1;
-    }
 
-    if (needed_clusters < existing_clusters) {
-        return shrink_cluster_chain(
-            first_cluster,
-            needed_clusters
-        );
-    }
-
-    return 1;
+    return fat16_write_at(path, 0, data, size) == (int)size;
 }
