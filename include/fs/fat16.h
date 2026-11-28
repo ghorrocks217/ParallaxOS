@@ -50,6 +50,15 @@ int fat16_read_at(
     unsigned size
 );
 
+int fat16_write_at(
+    const char *path,
+    unsigned offset,
+    const char *buffer,
+    unsigned size
+);
+
+int fat16_truncate(const char *path, unsigned size);
+
 int fat16_create(const char *path);
 int fat16_mkdir(const char *path);
 int fat16_remove(const char *path);

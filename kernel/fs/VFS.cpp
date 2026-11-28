@@ -231,6 +231,24 @@ static int fat16_driver_read_at(
     return fat16_read_at(path, offset, buffer, size);
 }
 
+static int fat16_driver_write_at(
+    void *,
+    const char *path,
+    unsigned offset,
+    const char *buffer,
+    unsigned size
+) {
+    return fat16_write_at(path, offset, buffer, size);
+}
+
+static int fat16_driver_truncate(
+    void *,
+    const char *path,
+    unsigned size
+) {
+    return fat16_truncate(path, size);
+}
+
 static int fat16_driver_list(
     void *,
     const char *path,
@@ -258,8 +276,8 @@ static const vfs_fs_ops fat16_operations = {
     fat16_driver_list,
     fat16_driver_stat,
     fat16_driver_read_at,
-    0,
-    0
+    fat16_driver_write_at,
+    fat16_driver_truncate
 };
 
 /* ---------------------------------------------------------
