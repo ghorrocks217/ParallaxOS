@@ -2549,6 +2549,7 @@ extern "C" int fat16_remove(const char *path) {
     return free_cluster_chain(first_cluster);
 }
 
+
 extern "C" int fat16_write(
     const char *path,
     const char *data,
@@ -2557,11 +2558,115 @@ extern "C" int fat16_write(
     if (!fs.mounted || !path || (!data && size))
         return 0;
 
-    if (!fat16_truncate(path, 0))
+    if (size > 0x7FFFFFFFu)
         return 0;
 
-    if (size == 0)
-        return 1;
+    unsigned parent_cluster;
+    unsigned entry_lba;
+    unsigned entry_offset;
+    unsigned char entry[FAT16_ENTRY_SIZE];
 
-    return fat16_write_at(path, 0, data, size) == (int)size;
+    if (!resolve_file(
+            path,
+            &parent_cluster,
+            entry,
+            &entry_lba,
+            &entry_offset))
+        return 0;
+
+    if (entry[11] & (
+            FAT16_ATTR_READ_ONLY |
+            FAT16_ATTR_DIRECTORY |
+            FAT16_ATTR_VOLUME))
+        return 0;
+
+    unsigned old_size = read32(entry + 28);
+
+    unsigned old_first =
+        ((unsigned)read16(entry + 20) << 16) |
+        read16(entry + 26);
+
+    /* Validate the existing file before modifying anything. */
+    if (old_size != 0 && !valid_cluster(old_first))
+        return 0;
+
+    unsigned old_count;
+    unsigned old_last;
+
+    if (!fat16_count_chain(
+            old_first,
+            &old_count,
+            &old_last))
+        return 0;
+
+    unsigned cluster_bytes =
+        fs.sectors_per_cluster * FAT16_SECTOR_SIZE;
+
+    if (!cluster_bytes)
+        return 0;
+
+    unsigned required_clusters =
+        size / cluster_bytes +
+        (size % cluster_bytes != 0);
+
+    if (required_clusters > fs.cluster_count)
+        return 0;
+
+    /*
+     * Build a completely separate replacement chain.
+     * The original file remains untouched.
+     */
+    unsigned new_first = 0;
+    unsigned new_chain = 0;
+
+    if (required_clusters != 0) {
+        if (!fat16_extend_chain(
+                &new_first,
+                0,
+                0,
+                required_clusters,
+                &new_chain))
+            return 0;
+    }
+
+    /* Write replacement contents before changing the directory entry. */
+    if (size != 0) {
+        if (!fat16_write_chain_range(
+                new_first,
+                0,
+                data,
+                size,
+                0)) {
+            if (new_chain)
+                free_cluster_chain(new_chain);
+
+            return 0;
+        }
+    }
+
+    /*
+     * Commit the replacement.
+     *
+     * If this reports failure, retain both chains. The sector write
+     * may have reached the device even if the driver reported failure.
+     */
+    if (!fat16_update_file_entry(
+            entry_lba,
+            entry_offset,
+            new_first,
+            size)) {
+        return 0;
+    }
+
+    /*
+     * The new file is now referenced by its directory entry.
+     * Reclaim the old chain only after that point.
+     *
+     * A reclamation failure can leak space, but does not invalidate
+     * the replacement file.
+     */
+    if (old_first != 0)
+        free_cluster_chain(old_first);
+
+    return 1;
 }

@@ -708,8 +708,10 @@ static int valid_fd(int fd) {
            file_descriptors[fd].used;
 }
 
+
 int vfs_open(const char *path, unsigned flags) {
-    if (!path || path[0] != '/')
+    if (!path || path[0] != '/' ||
+        str_length(path) >= VFS_PATH_MAX)
         return -1;
 
     if (!(flags & (VFS_O_READ | VFS_O_WRITE)))
@@ -728,27 +730,7 @@ int vfs_open(const char *path, unsigned flags) {
         !(flags & VFS_O_WRITE))
         return -1;
 
-    if (!vfs_exists(path)) {
-        if (!(flags & VFS_O_CREATE))
-            return -1;
-
-        if (!vfs_create(path))
-            return -1;
-    }
-
-    unsigned type = 0;
-    unsigned size = 0;
-
-    if (!vfs_stat(path, &type, &size) || type != VFS_FILE)
-        return -1;
-
-    if (flags & VFS_O_TRUNC) {
-        if (!vfs_truncate(path, 0))
-            return -1;
-
-        size = 0;
-    }
-
+    /* Reserve a descriptor before modifying the filesystem. */
     int slot = -1;
 
     for (unsigned i = 0; i < VFS_MAX_FDS; ++i) {
@@ -760,6 +742,30 @@ int vfs_open(const char *path, unsigned flags) {
 
     if (slot < 0)
         return -1;
+
+    int exists = vfs_exists(path);
+
+    if (!exists) {
+        if (!(flags & VFS_O_CREATE))
+            return -1;
+
+        if (!vfs_create(path))
+            return -1;
+    }
+
+    unsigned type = 0;
+    unsigned size = 0;
+
+    if (!vfs_stat(path, &type, &size) ||
+        type != VFS_FILE)
+        return -1;
+
+    if (flags & VFS_O_TRUNC) {
+        if (!vfs_truncate(path, 0))
+            return -1;
+
+        size = 0;
+    }
 
     VfsFileDescriptor *fd = &file_descriptors[slot];
 
@@ -777,6 +783,7 @@ int vfs_open(const char *path, unsigned flags) {
 
     return slot;
 }
+
 
 int vfs_read_fd(int fd, char *buffer, unsigned size) {
     if (!valid_fd(fd) || (!buffer && size))
