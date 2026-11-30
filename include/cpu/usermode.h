@@ -4,7 +4,7 @@
 void enter_user_mode(
     unsigned entry,
     unsigned user_stack,
-    unsigned kernel_stack_top
+    unsigned kernel_stack
 );
 
 void leave_user_mode(void) __attribute__((noreturn));

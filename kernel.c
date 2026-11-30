@@ -12,6 +12,7 @@
 #include "fs/fat16.h"
 #include "fs/ext2.h"
 #include "fs/iso9660.h"
+#include "process/elf.h"
 
 #define STACK_SIZE 8192
 
@@ -738,7 +739,7 @@ struct user_process_runtime {
     void *kernel_stack;
     unsigned kernel_stack_top;
 
-    unsigned code_page;
+    elf32_image image;
     unsigned stack_page;
 
     address_space space;
@@ -832,113 +833,64 @@ extern void paging_switch_directory(unsigned directory);
 static void user_mode_test(void);
 
 static void user_mode_test(void) {
-    static const unsigned char user_program[] = {
-        /* SYS_WRITE(0x00400100) */
-        0xB8, 0x01, 0x00, 0x00, 0x00,
-        0xBB, 0x00, 0x01, 0x40, 0x00,
-        0xCD, 0x80,
-
-        /* Yield to another process. */
-        0xB8, 0x02, 0x00, 0x00, 0x00,
-        0xCD, 0x80,
-
-        /* SYS_EXIT(42) */
-        0xB8, 0x00, 0x00, 0x00, 0x00,
-        0xBB, 0x2A, 0x00, 0x00, 0x00,
-        0xCD, 0x80,
-
-        /* Should never reach this. */
-        0xEB, 0xFE
-    };
-
-    static const char *messages[USER_PROCESS_LIMIT] = {
-        "Hello from user process A!\n",
-        "Hello from user process B!\n"
-    };
-
     static const char *names[USER_PROCESS_LIMIT] = {
-        "process-a",
-        "process-b"
+        "elf-process-a",
+        "elf-process-b"
     };
 
-    memset(
-        user_processes,
-        0,
-        sizeof(user_processes)
-    );
+    memset(user_processes, 0, sizeof(user_processes));
 
     current_user_slot = -1;
     active_user_pid = 0;
 
-    /*
-     * Allocate kernel stacks before creating address spaces.
-     * This ensures their existing kernel heap mappings are copied
-     * into the process page directories.
-     */
+    /* Allocate kernel stacks. */
     for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
-        user_processes[i].kernel_stack =
-            kmalloc(STACK_SIZE);
+        struct user_process_runtime *p = &user_processes[i];
 
-        if (!user_processes[i].kernel_stack)
+        p->kernel_stack = kmalloc(STACK_SIZE);
+
+        if (!p->kernel_stack)
             panic("could not allocate user kernel stack");
 
-        user_processes[i].kernel_stack_top =
-            (unsigned)user_processes[i].kernel_stack
-            + STACK_SIZE;
+        p->kernel_stack_top =
+            (unsigned)p->kernel_stack + STACK_SIZE;
     }
 
-    /*
-     * Create two independent address spaces.
-     */
+    /* Load each executable and prepare its address space. */
     for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
-        struct user_process_runtime *p =
-            &user_processes[i];
-
-        p->code_page = pmm_alloc();
-        p->stack_page = pmm_alloc();
-
-        if (!p->code_page || !p->stack_page)
-            panic("could not allocate user pages");
+        struct user_process_runtime *p = &user_processes[i];
 
         if (!address_space_create(&p->space))
             panic("could not create address space");
 
-        memset((void *)p->code_page, 0, PAGE);
-        memset((void *)p->stack_page, 0, PAGE);
+        kprintf("USERMODE: loading process %u\n", i);
 
-        memcpy(
-            (void *)p->code_page,
-            user_program,
-            sizeof(user_program)
-        );
-
-        memcpy(
-            (void *)(p->code_page + 0x100),
-            messages[i],
-            32
-        );
-
-        if (!address_space_map_user(
+        if (!elf32_load(
+                "/disk/INIT.ELF",
                 &p->space,
-                USER_CODE,
-                p->code_page,
-                PTE_W
-            )) {
-            panic("could not map user code");
+                &p->image)) {
+            panic("could not load /disk/INIT.ELF");
         }
+
+        p->stack_page = pmm_alloc();
+
+        if (!p->stack_page)
+            panic("could not allocate user stack");
+
+        memset((void *)p->stack_page, 0, PAGE);
 
         if (!address_space_map_user(
                 &p->space,
                 USER_STACK,
                 p->stack_page,
-                PTE_W
-            )) {
+                PTE_W)) {
             panic("could not map user stack");
         }
 
+        /* Register the process with the process manager. */
         int pid = process_create(
             names[i],
-            USER_CODE,
+            p->image.entry,
             USER_STACK + PAGE,
             p->space.directory
         );
@@ -949,101 +901,85 @@ static void user_mode_test(void) {
         p->pid = (unsigned)pid;
         p->used = 1;
         p->state = PROCESS_READY;
-    }
 
-    /*
-     * Build the initial interrupt frame for process B.
-     *
-     * entry.asm restores this exact layout:
-     * pusha registers, interrupt number, error code,
-     * EIP, CS, EFLAGS, user ESP, user SS.
-     */
-    {
-        struct user_process_runtime *p =
-            &user_processes[1];
-
+        /* Build its initial Ring 3 interrupt frame. */
         struct regs *frame =
-            (struct regs *)(p->kernel_stack_top
-                            - sizeof(struct regs));
+            (struct regs *)(p->kernel_stack_top - sizeof(struct regs));
 
         memset(frame, 0, sizeof(struct regs));
 
-        frame->eip = USER_CODE;
+        frame->eip = p->image.entry;
         frame->cs = SEL_UCODE;
         frame->eflags = 0x202;
         frame->useresp = USER_STACK + PAGE;
         frame->ss = SEL_UDATA;
 
         p->frame = frame;
+
+        kprintf(
+            "USERMODE: PID %u entry=%x frame=%x\n",
+            p->pid,
+            p->image.entry,
+            (unsigned)frame
+        );
     }
 
-    /*
-     * Process A enters through enter_user_mode().
-     * Its first timer interrupt will save its frame and switch
-     * execution to process B.
-     */
+    /* Start process A. */
+    struct user_process_runtime *first = &user_processes[0];
+
     current_user_slot = 0;
-    active_user_pid = user_processes[0].pid;
+    active_user_pid = first->pid;
 
-    user_processes[0].state = PROCESS_RUNNING;
+    first->state = PROCESS_RUNNING;
 
-    process_set_state(
-        user_processes[0].pid,
-        PROCESS_RUNNING
-    );
+    process_set_state(first->pid, PROCESS_RUNNING);
 
-    address_space_activate(&user_processes[0].space);
-
-    tss_set_stack(
-        user_processes[0].kernel_stack_top
-    );
+    address_space_activate(&first->space);
+    tss_set_stack(first->kernel_stack_top);
 
     kprintf(
-        "Starting user processes %u and %u\n",
+        "Launching ELF processes %u and %u\n",
         user_processes[0].pid,
         user_processes[1].pid
     );
 
-    kprintf("Ring 3 preemption enabled.\n");
-
-    /*
-     * Do not mask IRQ0. The PIT must be allowed to preempt
-     * the user processes.
-     */
     enter_user_mode(
-        USER_CODE,
+        first->image.entry,
         USER_STACK + PAGE,
-        user_processes[0].kernel_stack_top
+        first->kernel_stack_top
     );
 
-    /*
-     * Execution resumes here only after every user process exits.
-     * We are safely back on the original kernel stack.
-     */
-    kprintf("All user processes exited.\n");
+    /* All processes have exited. We're back in Ring 0. */
+    kputs("All ELF processes exited.\n");
 
     for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
-        struct user_process_runtime *p =
-            &user_processes[i];
+        struct user_process_runtime *p = &user_processes[i];
 
         if (!p->used)
             continue;
 
+        struct process_info info;
+        int exit_code = -1;
+
+        for (unsigned j = 0; j < process_count(); ++j) {
+            if (process_get_info(j, &info) && info.pid == p->pid) {
+                exit_code = info.exit_code;
+                break;
+            }
+        }
+
         kprintf(
             "Process %u exited with code %d\n",
             p->pid,
-            ({
-                struct process_info info;
-                process_get_info(i, &info)
-                    ? info.exit_code
-                    : -1;
-            })
+            exit_code
         );
 
-        address_space_destroy(&p->space);
+        elf32_unload(&p->space, &p->image);
 
-        pmm_free(p->code_page);
+        address_space_unmap_user(&p->space, USER_STACK);
         pmm_free(p->stack_page);
+
+        address_space_destroy(&p->space);
 
         kfree(p->kernel_stack);
 

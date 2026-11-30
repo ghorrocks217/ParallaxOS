@@ -8,6 +8,9 @@ CFLAGS = -m32 -ffreestanding -fno-builtin -fno-pic -fno-pie \
          -fno-tree-loop-distribute-patterns -mgeneral-regs-only \
          -O2 -Wall -Iinclude
 
+USER_CFLAGS = -m32 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+         -fno-stack-protector -fno-asynchronous-unwind-tables \
+         -O2 -Wall
 
 CXX = g++
 
@@ -88,14 +91,22 @@ kernel/fs/VFS.o: kernel/fs/VFS.cpp include/fs/vfs.h include/fs/ramfs.h include/f
 kernel/fs/RamFS.o: kernel/fs/RamFS.cpp include/fs/ramfs.h include/fs/vfs.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+user/init.o: user/init.c
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+user/init.elf: user/init.o user/linker.ld
+	$(LD) -m elf_i386 -T user/linker.ld -o $@ user/init.o
+
 os.img: boot.bin stage2.bin kernel.bin
 	cat boot.bin stage2.bin kernel.bin > $@
 	truncate -s 1M $@
 
 # 16 MB FAT16 volume (needs dosfstools + mtools). Delete data.img to regenerate.
-data.img:
+data.img: user/init.elf
+	rm -f $@
 	mkfs.fat -F 16 -C $@ 16384
 	mcopy -i $@ test.txt ::TEST.TXT
+	mcopy -i $@ user/init.elf ::INIT.ELF
 
 # 8 MB ext2 volume with a few test files (needs e2fsprogs). Delete ext2.img to regenerate.
 ext2.img:
@@ -112,6 +123,6 @@ run: os.img data.img ext2.img parallax.iso
 		-drive file=ext2.img,format=raw,if=ide,index=3
 
 clean:
-	rm -f *.bin *.o kernel/cpu/*.o kernel/process/*.o kernel/memory/*.o kernel/fs/*.o kernel/drivers/*.o kernel/storage/*.o os.img
+	rm -f *.bin *.o kernel/cpu/*.o kernel/process/*.o kernel/memory/*.o kernel/fs/*.o kernel/drivers/*.o kernel/storage/*.o os.img user/*.o user/*.elf
 
 .PHONY: all run clean

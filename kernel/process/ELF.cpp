@@ -5,6 +5,7 @@
 extern "C" {
     unsigned pmm_alloc(void);
     void pmm_free(unsigned address);
+    void kprintf(const char *format, ...);
 }
 
 #define ELF_PAGE_SIZE       4096u
@@ -19,7 +20,7 @@ extern "C" {
 #define ELF_MACHINE_386     3
 
 #define ELF_PT_LOAD         1
-#define ELF_PF_W             2
+#define ELF_PF_W            2
 
 struct __attribute__((packed)) Elf32Header {
     unsigned char ident[16];
@@ -62,7 +63,17 @@ static int read_exact(
         size
     );
 
-    return result == (int)size;
+    if (result != (int)size) {
+        kprintf(
+            "ELF: read failed offset=%u requested=%u got=%d\n",
+            offset,
+            size,
+            result
+        );
+        return 0;
+    }
+
+    return 1;
 }
 
 static int add_page(
@@ -76,13 +87,17 @@ static int add_page(
             return 1;
     }
 
-    if (image->page_count >= ELF32_MAX_PAGES)
+    if (image->page_count >= ELF32_MAX_PAGES) {
+        kprintf("ELF: maximum page count exceeded\n");
         return 0;
+    }
 
     unsigned physical = pmm_alloc();
 
-    if (!physical)
+    if (!physical) {
+        kprintf("ELF: physical allocation failed\n");
         return 0;
+    }
 
     unsigned char *memory = (unsigned char *)physical;
 
@@ -95,6 +110,7 @@ static int add_page(
             physical,
             2u
         )) {
+        kprintf("ELF: mapping failed at %x\n", virtual_address);
         pmm_free(physical);
         return 0;
     }
@@ -103,6 +119,8 @@ static int add_page(
 
     page->virtual_address = virtual_address;
     page->physical_address = physical;
+
+    (void)flags;
 
     return 1;
 }
@@ -118,10 +136,10 @@ static int copy_to_image(
 
     while (copied < size) {
         unsigned virtual_address = destination + copied;
-        unsigned page_address =
-            virtual_address & ~(ELF_PAGE_SIZE - 1);
 
-        unsigned offset = virtual_address & (ELF_PAGE_SIZE - 1);
+        unsigned offset =
+            virtual_address & (ELF_PAGE_SIZE - 1);
+
         unsigned amount = ELF_PAGE_SIZE - offset;
 
         if (amount > size - copied)
@@ -132,8 +150,13 @@ static int copy_to_image(
             virtual_address
         );
 
-        if (!physical)
+        if (!physical) {
+            kprintf(
+                "ELF: translation failed at %x\n",
+                virtual_address
+            );
             return 0;
+        }
 
         unsigned char *target = (unsigned char *)physical;
 
@@ -157,24 +180,34 @@ static int load_segment(
     if (segment->memsz == 0)
         return segment->filesz == 0;
 
-    if (segment->filesz > segment->memsz)
+    if (segment->filesz > segment->memsz) {
+        kprintf("ELF: filesz exceeds memsz\n");
         return 0;
+    }
 
     if (segment->offset > file_size ||
-        segment->filesz > file_size - segment->offset)
+        segment->filesz > file_size - segment->offset) {
+        kprintf("ELF: segment extends beyond file\n");
         return 0;
+    }
 
     if (segment->vaddr < ELF_USER_MIN ||
-        segment->vaddr >= ELF_USER_MAX)
+        segment->vaddr >= ELF_USER_MAX) {
+        kprintf("ELF: invalid segment address %x\n", segment->vaddr);
         return 0;
+    }
 
-    if (segment->memsz > ELF_USER_MAX - segment->vaddr)
+    if (segment->memsz > ELF_USER_MAX - segment->vaddr) {
+        kprintf("ELF: segment too large\n");
         return 0;
+    }
 
     unsigned end = segment->vaddr + segment->memsz;
 
-    if (end <= segment->vaddr || end > ELF_USER_MAX)
+    if (end <= segment->vaddr || end > ELF_USER_MAX) {
+        kprintf("ELF: invalid segment end\n");
         return 0;
+    }
 
     unsigned first_page =
         segment->vaddr & ~(ELF_PAGE_SIZE - 1);
@@ -199,6 +232,7 @@ static int load_segment(
         return 1;
 
     char buffer[256];
+
     unsigned remaining = segment->filesz;
     unsigned file_offset = segment->offset;
     unsigned destination = segment->vaddr;
@@ -234,8 +268,12 @@ extern "C" int elf32_load(
     address_space *space,
     elf32_image *image
 ) {
-    if (!path || !space || !space->directory || !image)
+    kprintf("ELF: loading %s\n", path ? path : "(null)");
+
+    if (!path || !space || !space->directory || !image) {
+        kprintf("ELF: invalid arguments\n");
         return 0;
+    }
 
     image->entry = 0;
     image->page_count = 0;
@@ -243,40 +281,95 @@ extern "C" int elf32_load(
     unsigned file_type = 0;
     unsigned file_size = 0;
 
-    if (!vfs_stat(path, &file_type, &file_size) ||
-        file_type != VFS_FILE ||
-        file_size < sizeof(Elf32Header))
+    int stat_result = vfs_stat(path, &file_type, &file_size);
+
+    if (!stat_result) {
+        kprintf("ELF: vfs_stat failed for %s\n", path);
         return 0;
+    }
+
+    kprintf(
+        "ELF: file type=%u size=%u\n",
+        file_type,
+        file_size
+    );
+
+    if (file_type != VFS_FILE) {
+        kprintf("ELF: path is not a regular file\n");
+        return 0;
+    }
+
+    if (file_size < sizeof(Elf32Header)) {
+        kprintf("ELF: file too small\n");
+        return 0;
+    }
 
     Elf32Header header;
 
-    if (!read_exact(path, 0, &header, sizeof(header)))
+    if (!read_exact(path, 0, &header, sizeof(header))) {
+        kprintf("ELF: could not read ELF header\n");
         return 0;
+    }
 
     if (header.ident[0] != 0x7F ||
         header.ident[1] != 'E' ||
         header.ident[2] != 'L' ||
-        header.ident[3] != 'F' ||
-        header.ident[4] != ELF_CLASS_32 ||
-        header.ident[5] != ELF_DATA_LSB ||
-        header.ident[6] != ELF_VERSION_CURRENT)
+        header.ident[3] != 'F') {
+        kprintf("ELF: invalid magic\n");
         return 0;
+    }
 
-    if (header.type != ELF_TYPE_EXEC ||
-        header.machine != ELF_MACHINE_386 ||
-        header.version != ELF_VERSION_CURRENT)
+    if (header.ident[4] != ELF_CLASS_32) {
+        kprintf("ELF: not a 32-bit executable\n");
         return 0;
+    }
+
+    if (header.ident[5] != ELF_DATA_LSB) {
+        kprintf("ELF: unsupported byte order\n");
+        return 0;
+    }
+
+    if (header.ident[6] != ELF_VERSION_CURRENT) {
+        kprintf("ELF: unsupported ELF version\n");
+        return 0;
+    }
+
+    if (header.type != ELF_TYPE_EXEC) {
+        kprintf("ELF: not an executable (type=%u)\n", header.type);
+        return 0;
+    }
+
+    if (header.machine != ELF_MACHINE_386) {
+        kprintf("ELF: wrong architecture (machine=%u)\n", header.machine);
+        return 0;
+    }
+
+    if (header.version != ELF_VERSION_CURRENT) {
+        kprintf("ELF: invalid header version\n");
+        return 0;
+    }
 
     if (header.ehsize != sizeof(Elf32Header) ||
         header.phentsize != sizeof(Elf32ProgramHeader) ||
         header.phnum == 0 ||
-        header.phnum > 32)
+        header.phnum > 32) {
+        kprintf("ELF: invalid program header table\n");
         return 0;
+    }
 
     if (header.phoff > file_size ||
         header.phnum >
-            (file_size - header.phoff) / sizeof(Elf32ProgramHeader))
+            (file_size - header.phoff) / sizeof(Elf32ProgramHeader)) {
+        kprintf("ELF: program header table outside file\n");
         return 0;
+    }
+
+    kprintf(
+        "ELF: entry=%x phoff=%u phnum=%u\n",
+        header.entry,
+        header.phoff,
+        header.phnum
+    );
 
     int entry_is_loaded = 0;
 
@@ -291,11 +384,23 @@ extern "C" int elf32_load(
                 offset,
                 &segment,
                 sizeof(segment)
-            ))
+            )) {
+            kprintf("ELF: failed reading program header %u\n", i);
             goto failure;
+        }
 
         if (segment.type != ELF_PT_LOAD)
             continue;
+
+        kprintf(
+            "ELF: segment %u vaddr=%x offset=%x filesz=%u memsz=%u flags=%x\n",
+            i,
+            segment.vaddr,
+            segment.offset,
+            segment.filesz,
+            segment.memsz,
+            segment.flags
+        );
 
         if (!load_segment(
                 path,
@@ -303,8 +408,10 @@ extern "C" int elf32_load(
                 image,
                 &segment,
                 file_size
-            ))
+            )) {
+            kprintf("ELF: failed loading segment %u\n", i);
             goto failure;
+        }
 
         unsigned segment_end = segment.vaddr + segment.memsz;
 
@@ -313,13 +420,24 @@ extern "C" int elf32_load(
             entry_is_loaded = 1;
     }
 
-    if (!entry_is_loaded)
+    if (!entry_is_loaded) {
+        kprintf("ELF: entry point %x is not in a loaded segment\n",
+                header.entry);
         goto failure;
+    }
 
     image->entry = header.entry;
+
+    kprintf(
+        "ELF: loaded successfully, entry=%x pages=%u\n",
+        image->entry,
+        image->page_count
+    );
+
     return 1;
 
 failure:
+    kprintf("ELF: unloading failed image\n");
     elf32_unload(space, image);
     return 0;
 }
