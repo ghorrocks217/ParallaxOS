@@ -12,6 +12,7 @@ typedef struct {
     unsigned io_base;
     unsigned control_base;
     unsigned drive;
+    int atapi;          /* 1 = ATAPI CD-ROM (read-only, 2048-byte native sectors) */
 } ata_device_info;
 
 #ifdef __cplusplus
