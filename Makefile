@@ -42,8 +42,8 @@ kernel/%.o: kernel/%.cpp
 serial.o: kernel/drivers/serial.c include/drivers/serial.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o linker.ld
-	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o
+kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o linker.ld kernel/process/ELF.o
+	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o kernel/process/ELF.o
 	@test $$(wc -c < kernel.bin) -le $(KERNEL_MAX) || { echo "ERROR: kernel.bin is bigger than KERNEL_MAX; raise KERNEL_SECTORS in boot/stage2.asm and KERNEL_MAX here"; exit 1; }
 
 kernel/cpu/gdt.o: kernel/cpu/gdt.c include/cpu/gdt.h
@@ -68,6 +68,9 @@ kernel/process/syscall.o: kernel/process/syscall.c include/process/syscall.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 kernel/process/ProcessManager.o: kernel/process/ProcessManager.cpp include/process/process.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+kernel/process/ELF.o: kernel/process/ELF.cpp include/process/elf.h include/fs/vfs.h include/memory/address_space.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 kernel/memory/AddressSpace.o: kernel/memory/AddressSpace.cpp include/memory/address_space.h
