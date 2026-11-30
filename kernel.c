@@ -726,26 +726,120 @@ unsigned user_mode_saved_eflags = 0;
 
 static unsigned active_user_pid = 0;
 
+#define USER_PROCESS_LIMIT 2
+
+struct user_process_runtime {
+    unsigned used;
+    unsigned pid;
+    unsigned state;
+
+    struct regs *frame;
+
+    void *kernel_stack;
+    unsigned kernel_stack_top;
+
+    unsigned code_page;
+    unsigned stack_page;
+
+    address_space space;
+};
+
+static struct user_process_runtime user_processes[USER_PROCESS_LIMIT];
+
+static int current_user_slot = -1;
+
+/*
+ * Select the next runnable Ring 3 process.
+ *
+ * The interrupt frame belongs to the process that was interrupted.
+ * Returning another process's frame makes entry.asm restore that process.
+ */
+static struct regs *user_schedule(struct regs *frame, int exiting) {
+    int previous = current_user_slot;
+
+    if (previous >= 0) {
+        struct user_process_runtime *p =
+            &user_processes[previous];
+
+        if (exiting) {
+            p->state = PROCESS_EXITED;
+            p->frame = 0;
+        } else {
+            p->frame = frame;
+            p->state = PROCESS_READY;
+            process_set_state(p->pid, PROCESS_READY);
+        }
+    }
+
+    int selected = -1;
+
+    for (int step = 1; step <= USER_PROCESS_LIMIT; ++step) {
+        int index = (previous + step) % USER_PROCESS_LIMIT;
+
+        struct user_process_runtime *p =
+            &user_processes[index];
+
+        if (!p->used)
+            continue;
+
+        if (p->state != PROCESS_READY)
+            continue;
+
+        if (!p->frame)
+            continue;
+
+        selected = index;
+        break;
+    }
+
+    /*
+     * No runnable user process remains.
+     * Return to the kernel caller of enter_user_mode().
+     *
+     * Do not free the current process stack here. We are still
+     * executing on it until leave_user_mode switches stacks.
+     */
+    if (selected < 0) {
+        current_user_slot = -1;
+        active_user_pid = 0;
+
+        paging_switch_directory(
+            address_space_kernel_directory()
+        );
+
+        tss_set_stack(0x90000u);
+
+        leave_user_mode();
+    }
+
+    struct user_process_runtime *next =
+        &user_processes[selected];
+
+    current_user_slot = selected;
+    active_user_pid = next->pid;
+
+    next->state = PROCESS_RUNNING;
+    process_set_state(next->pid, PROCESS_RUNNING);
+
+    paging_switch_directory(next->space.directory);
+    tss_set_stack(next->kernel_stack_top);
+
+    return next->frame;
+}
+
 extern void paging_switch_directory(unsigned directory);
 
 static void user_mode_test(void);
 
 static void user_mode_test(void) {
-    unsigned code_page = pmm_alloc();
-    unsigned stack_page = pmm_alloc();
-
-    if (!code_page || !stack_page)
-        panic("could not allocate user pages");
-
-    address_space space;
-
-    if (!address_space_create(&space))
-        panic("could not create process address space");
-
     static const unsigned char user_program[] = {
-        /* SYS_WRITE(message) */
+        /* SYS_WRITE(0x00400100) */
         0xB8, 0x01, 0x00, 0x00, 0x00,
         0xBB, 0x00, 0x01, 0x40, 0x00,
+        0xCD, 0x80,
+
+        /* Yield to another process. */
+        0xB8, 0x02, 0x00, 0x00, 0x00,
         0xCD, 0x80,
 
         /* SYS_EXIT(42) */
@@ -753,83 +847,211 @@ static void user_mode_test(void) {
         0xBB, 0x2A, 0x00, 0x00, 0x00,
         0xCD, 0x80,
 
-        /* Should never reach this */
+        /* Should never reach this. */
         0xEB, 0xFE
     };
 
-    static const char message[] = "Hello from isolated Ring 3!\n";
+    static const char *messages[USER_PROCESS_LIMIT] = {
+        "Hello from user process A!\n",
+        "Hello from user process B!\n"
+    };
 
-    memset((void *)code_page, 0, PAGE);
-    memset((void *)stack_page, 0, PAGE);
+    static const char *names[USER_PROCESS_LIMIT] = {
+        "process-a",
+        "process-b"
+    };
 
-    memcpy((void *)code_page, user_program, sizeof(user_program));
-    memcpy((void *)(code_page + 0x100), message, sizeof(message));
-
-    if (!address_space_map_user(
-            &space, USER_CODE, code_page, PTE_W)) {
-        panic("could not map user code");
-    }
-
-    if (!address_space_map_user(
-            &space, USER_STACK, stack_page, PTE_W)) {
-        panic("could not map user stack");
-    }
-
-    int pid = process_create(
-        "ring3-demo",
-        USER_CODE,
-        USER_STACK + PAGE,
-        space.directory
+    memset(
+        user_processes,
+        0,
+        sizeof(user_processes)
     );
 
-    if (pid < 0)
-        panic("process table is full");
+    current_user_slot = -1;
+    active_user_pid = 0;
 
-    active_user_pid = (unsigned)pid;
+    /*
+     * Allocate kernel stacks before creating address spaces.
+     * This ensures their existing kernel heap mappings are copied
+     * into the process page directories.
+     */
+    for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
+        user_processes[i].kernel_stack =
+            kmalloc(STACK_SIZE);
 
-    process_set_state((unsigned)pid, PROCESS_RUNNING);
+        if (!user_processes[i].kernel_stack)
+            panic("could not allocate user kernel stack");
 
-    kprintf("Created process %u\n", (unsigned)pid);
-    kprintf("Kernel directory: %x\n",
-            address_space_kernel_directory());
-    kprintf("Process directory: %x\n", space.directory);
+        user_processes[i].kernel_stack_top =
+            (unsigned)user_processes[i].kernel_stack
+            + STACK_SIZE;
+    }
 
-    address_space_activate(&space);
+    /*
+     * Create two independent address spaces.
+     */
+    for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
+        struct user_process_runtime *p =
+            &user_processes[i];
 
-    void *kernel_stack = kmalloc(STACK_SIZE);
+        p->code_page = pmm_alloc();
+        p->stack_page = pmm_alloc();
 
-    if (!kernel_stack)
-        panic("could not allocate user kernel stack");
+        if (!p->code_page || !p->stack_page)
+            panic("could not allocate user pages");
 
-    unsigned kernel_stack_top =
-        (unsigned)kernel_stack + STACK_SIZE;
+        if (!address_space_create(&p->space))
+            panic("could not create address space");
 
-    tss_set_stack(kernel_stack_top);
+        memset((void *)p->code_page, 0, PAGE);
+        memset((void *)p->stack_page, 0, PAGE);
 
-    /* Disable timer preemption while the isolated user program runs. */
-    outb(0x21, inb(0x21) | 0x01);
+        memcpy(
+            (void *)p->code_page,
+            user_program,
+            sizeof(user_program)
+        );
 
-    kprintf("Entering isolated Ring 3...\n");
+        memcpy(
+            (void *)(p->code_page + 0x100),
+            messages[i],
+            32
+        );
 
+        if (!address_space_map_user(
+                &p->space,
+                USER_CODE,
+                p->code_page,
+                PTE_W
+            )) {
+            panic("could not map user code");
+        }
+
+        if (!address_space_map_user(
+                &p->space,
+                USER_STACK,
+                p->stack_page,
+                PTE_W
+            )) {
+            panic("could not map user stack");
+        }
+
+        int pid = process_create(
+            names[i],
+            USER_CODE,
+            USER_STACK + PAGE,
+            p->space.directory
+        );
+
+        if (pid < 0)
+            panic("process table is full");
+
+        p->pid = (unsigned)pid;
+        p->used = 1;
+        p->state = PROCESS_READY;
+    }
+
+    /*
+     * Build the initial interrupt frame for process B.
+     *
+     * entry.asm restores this exact layout:
+     * pusha registers, interrupt number, error code,
+     * EIP, CS, EFLAGS, user ESP, user SS.
+     */
+    {
+        struct user_process_runtime *p =
+            &user_processes[1];
+
+        struct regs *frame =
+            (struct regs *)(p->kernel_stack_top
+                            - sizeof(struct regs));
+
+        memset(frame, 0, sizeof(struct regs));
+
+        frame->eip = USER_CODE;
+        frame->cs = SEL_UCODE;
+        frame->eflags = 0x202;
+        frame->useresp = USER_STACK + PAGE;
+        frame->ss = SEL_UDATA;
+
+        p->frame = frame;
+    }
+
+    /*
+     * Process A enters through enter_user_mode().
+     * Its first timer interrupt will save its frame and switch
+     * execution to process B.
+     */
+    current_user_slot = 0;
+    active_user_pid = user_processes[0].pid;
+
+    user_processes[0].state = PROCESS_RUNNING;
+
+    process_set_state(
+        user_processes[0].pid,
+        PROCESS_RUNNING
+    );
+
+    address_space_activate(&user_processes[0].space);
+
+    tss_set_stack(
+        user_processes[0].kernel_stack_top
+    );
+
+    kprintf(
+        "Starting user processes %u and %u\n",
+        user_processes[0].pid,
+        user_processes[1].pid
+    );
+
+    kprintf("Ring 3 preemption enabled.\n");
+
+    /*
+     * Do not mask IRQ0. The PIT must be allowed to preempt
+     * the user processes.
+     */
     enter_user_mode(
         USER_CODE,
         USER_STACK + PAGE,
-        kernel_stack_top
+        user_processes[0].kernel_stack_top
     );
 
-    kprintf("Process %u exited.\n", active_user_pid);
+    /*
+     * Execution resumes here only after every user process exits.
+     * We are safely back on the original kernel stack.
+     */
+    kprintf("All user processes exited.\n");
 
-    address_space_destroy(&space);
+    for (unsigned i = 0; i < USER_PROCESS_LIMIT; ++i) {
+        struct user_process_runtime *p =
+            &user_processes[i];
 
-    pmm_free(code_page);
-    pmm_free(stack_page);
+        if (!p->used)
+            continue;
 
-    kfree(kernel_stack);
+        kprintf(
+            "Process %u exited with code %d\n",
+            p->pid,
+            ({
+                struct process_info info;
+                process_get_info(i, &info)
+                    ? info.exit_code
+                    : -1;
+            })
+        );
 
+        address_space_destroy(&p->space);
+
+        pmm_free(p->code_page);
+        pmm_free(p->stack_page);
+
+        kfree(p->kernel_stack);
+
+        memset(p, 0, sizeof(*p));
+    }
+
+    current_user_slot = -1;
     active_user_pid = 0;
-
-    /* Re-enable the timer interrupt. */
-    outb(0x21, inb(0x21) & ~0x01);
 }
 
 /* =====================================================================
@@ -1264,15 +1486,38 @@ struct regs *isr_handler(struct regs *r) {
         );
 
         if (result == SYSCALL_TERMINATE) {
-            if (!active_user_pid ||
-                !process_exit(active_user_pid, (int)r->ebx)) {
+            if (current_user_slot < 0 ||
+                !active_user_pid) {
                 panic("invalid process exit request");
             }
 
-            paging_switch_directory(address_space_kernel_directory());
-            tss_set_stack(0x90000u);
+            struct user_process_runtime *p =
+                &user_processes[current_user_slot];
 
-            leave_user_mode();
+            if (!process_exit(
+                    p->pid,
+                    (int)r->ebx
+                )) {
+                panic("could not terminate process");
+            }
+
+            kprintf(
+                "Process %u exited with code %d\n",
+                p->pid,
+                (int)r->ebx
+            );
+
+            return user_schedule(r, 1);
+        }
+
+        if (result == SYSCALL_RESCHEDULE) {
+            if (current_user_slot < 0 ||
+                (r->cs & 3) != 3) {
+                r->eax = (unsigned)-1;
+                return r;
+            }
+
+            return user_schedule(r, 0);
         }
 
         r->eax = (unsigned)result;
@@ -1283,6 +1528,20 @@ struct regs *isr_handler(struct regs *r) {
         if (r->int_no == 32) {
             ticks++;
             pic_eoi(32);
+
+            /*
+             * Ring 3 timer interrupt:
+             * save this process's frame and choose another.
+             */
+            if ((r->cs & 3) == 3 &&
+                current_user_slot >= 0) {
+                return user_schedule(r, 0);
+            }
+
+            /*
+             * Ring 0 timer interrupt:
+             * retain the existing kernel task scheduler.
+             */
             schedule();
             return r;
         }
@@ -1301,6 +1560,8 @@ struct regs *isr_handler(struct regs *r) {
         pic_eoi(r->int_no);
         return r;
     }
+
+    /* Keep the existing exception-reporting code below this point. */
 
     color = 0x4F;
 
@@ -1342,9 +1603,6 @@ struct regs *isr_handler(struct regs *r) {
         r->ecx,
         r->edx
     );
-
-    for (;;)
-        __asm__ volatile("cli; hlt");
 
     return r;
 }

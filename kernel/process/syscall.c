@@ -29,8 +29,7 @@ int syscall_handler(
         }
 
         case SYS_YIELD:
-            kprintf("[syscall] SYS_YIELD is unavailable until user scheduling is implemented\n");
-            return -1;
+            return SYSCALL_RESCHEDULE;
 
         case SYS_EXIT:
             return SYSCALL_TERMINATE;
