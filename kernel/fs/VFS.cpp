@@ -517,6 +517,17 @@ void vfs_init(void) {
         vfs_mount("/disk", &fat16_operations, 0);
     }
 
+    if (ext2_is_mounted()) {
+        if (ramfs_create("/ext2", VFS_DIRECTORY) &&
+            vfs_mount("/ext2", ext2_get_operations(), 0)) {
+            kprintf("VFS: mounted ext2 at /ext2.\n");
+        } else {
+            kprintf("VFS: failed to mount /ext2.\n");
+        }
+    } else {
+        kprintf("VFS: ext2 is not mounted.\n");
+    }
+
     if (iso9660_is_mounted()) {
         kprintf("VFS: ISO9660 detected.\n");
 

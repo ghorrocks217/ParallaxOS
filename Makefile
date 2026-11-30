@@ -19,8 +19,8 @@ CXXFLAGS = -m32 -ffreestanding -fno-builtin -fno-pic -fno-pie \
 
 LDFLAGS = -m elf_i386 --oformat binary
 
-# 128 sectors * 512 bytes
-KERNEL_MAX = 65536
+# 256 sectors * 512 bytes -- must match KERNEL_SECTORS in boot/stage2.asm
+KERNEL_MAX = 131072
 
 all: os.img
 
@@ -33,7 +33,7 @@ stage2.bin: boot/stage2.asm
 entry.o: entry.asm
 	$(NASM) -f elf32 $< -o $@
 
-kernel.o: kernel.c
+kernel.o: kernel.c $(wildcard include/*/*.h)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 kernel/%.o: kernel/%.cpp
@@ -42,8 +42,9 @@ kernel/%.o: kernel/%.cpp
 serial.o: kernel/drivers/serial.c include/drivers/serial.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o linker.ld
-	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o
+kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o linker.ld
+	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o
+	@test $$(wc -c < kernel.bin) -le $(KERNEL_MAX) || { echo "ERROR: kernel.bin is bigger than KERNEL_MAX; raise KERNEL_SECTORS in boot/stage2.asm and KERNEL_MAX here"; exit 1; }
 
 kernel/cpu/gdt.o: kernel/cpu/gdt.c include/cpu/gdt.h
 	$(CC) $(CFLAGS) -c kernel/cpu/gdt.c -o kernel/cpu/gdt.o
@@ -58,6 +59,9 @@ kernel/fs/FAT16.o: kernel/fs/FAT16.cpp include/fs/fat16.h include/fs/vfs.h inclu
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 kernel/fs/ISO9660.o: kernel/fs/ISO9660.cpp include/fs/iso9660.h include/fs/vfs.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+kernel/fs/Ext2.o: kernel/fs/Ext2.cpp include/fs/ext2.h include/fs/vfs.h include/storage/block_device.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 kernel/process/syscall.o: kernel/process/syscall.c include/process/syscall.h
@@ -85,14 +89,24 @@ os.img: boot.bin stage2.bin kernel.bin
 	cat boot.bin stage2.bin kernel.bin > $@
 	truncate -s 1M $@
 
+# 16 MB FAT16 volume (needs dosfstools + mtools). Delete data.img to regenerate.
 data.img:
-	truncate -s 16M data.img
+	mkfs.fat -F 16 -C $@ 16384
+	mcopy -i $@ test.txt ::TEST.TXT
 
-run: os.img data.img parallax.iso
+# 8 MB ext2 volume with a few test files (needs e2fsprogs). Delete ext2.img to regenerate.
+ext2.img:
+	mkdir -p ext2-root/docs
+	echo "Hello from ext2!" > ext2-root/hello.txt
+	echo "Nested file on ext2." > ext2-root/docs/notes.txt
+	mke2fs -q -t ext2 -b 1024 -d ext2-root $@ 8M
+
+run: os.img data.img ext2.img parallax.iso
 	qemu-system-i386 \
 		-drive file=os.img,format=raw,if=ide,index=0 \
 		-drive file=data.img,format=raw,if=ide,index=1 \
-		-drive file=parallax.iso,media=cdrom,format=raw,if=ide,index=2
+		-drive file=parallax.iso,media=cdrom,format=raw,if=ide,index=2 \
+		-drive file=ext2.img,format=raw,if=ide,index=3
 
 clean:
 	rm -f *.bin *.o kernel/cpu/*.o kernel/process/*.o kernel/memory/*.o kernel/fs/*.o kernel/drivers/*.o kernel/storage/*.o os.img

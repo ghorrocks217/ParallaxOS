@@ -2355,6 +2355,15 @@ void kmain(void) {
     }
 
     /*
+     * Mount ext2 (read-only).
+     */
+    if (ext2_mount(3)) {
+        kputs("EXT2: mounted IDE device 3.\n");
+    } else {
+        kputs("EXT2: failed to mount IDE device 3.\n");
+    }
+
+    /*
      * Initialize CPU and memory subsystems.
      */
     gdt_init();

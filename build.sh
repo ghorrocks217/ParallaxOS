@@ -14,4 +14,4 @@ if [ $? -ne 0 ]; then
 fi
 
 echo "=== Booting in QEMU ==="
-qemu-system-i386 -drive format=raw,file=os.img
+make run

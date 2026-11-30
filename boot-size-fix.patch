@@ -1,0 +1,36 @@
+diff --git a/Makefile b/Makefile
+index 07f55d2..cd77ac1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -19,8 +19,8 @@ CXXFLAGS = -m32 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+ 
+ LDFLAGS = -m elf_i386 --oformat binary
+ 
+-# 128 sectors * 512 bytes
+-KERNEL_MAX = 65536
++# 256 sectors * 512 bytes -- must match KERNEL_SECTORS in boot/stage2.asm
++KERNEL_MAX = 131072
+ 
+ all: os.img
+ 
+@@ -44,6 +44,7 @@ serial.o: kernel/drivers/serial.c include/drivers/serial.h
+ 
+ kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o linker.ld
+ 	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o kernel/fs/Ext2.o
++	@test $$(wc -c < kernel.bin) -le $(KERNEL_MAX) || { echo "ERROR: kernel.bin is bigger than KERNEL_MAX; raise KERNEL_SECTORS in boot/stage2.asm and KERNEL_MAX here"; exit 1; }
+ 
+ kernel/cpu/gdt.o: kernel/cpu/gdt.c include/cpu/gdt.h
+ 	$(CC) $(CFLAGS) -c kernel/cpu/gdt.c -o kernel/cpu/gdt.o
+diff --git a/boot/stage2.asm b/boot/stage2.asm
+index d7db83c..8850f1f 100644
+--- a/boot/stage2.asm
++++ b/boot/stage2.asm
+@@ -3,7 +3,7 @@
+ 
+ KERNEL_SEG     equ 0x1000       ; loaded at 0x1000:0000 = 0x10000
+ KERNEL_LBA     equ 5            ; LBA 0 = stage1, 1-4 = stage2, 5.. = kernel
+-KERNEL_SECTORS equ 128          ; 32 KB: raise if kernel.bin grows
++KERNEL_SECTORS equ 256          ; 128 KB. Keep in sync with KERNEL_MAX in Makefile
+ 
+ stage2_start:
+     cli
