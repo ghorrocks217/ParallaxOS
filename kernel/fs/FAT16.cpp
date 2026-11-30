@@ -964,10 +964,11 @@ static int resolve_directory(
         if (!make_short_name(component, short_name))
             return 0;
 
-        if (!find_entry(current, short_name, entry, 0, 0))
+        if (find_entry(current, short_name, entry, 0, 0) != 1)
             return 0;
 
-        if (find_entry(current, short_name, entry, 0, 0) != 1)
+        /* Every intermediate component must be a directory. */
+        if (!(entry[11] & FAT16_ATTR_DIRECTORY))
             return 0;
 
         current =
