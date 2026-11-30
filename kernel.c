@@ -199,9 +199,19 @@ static unsigned parse_uint(const char *s) {
 
 /* Must match isr_common in entry.asm: pusha, then int_no/err_code, then CPU frame */
 struct regs {
-    unsigned int edi, esi, ebp, esp, ebx, edx, ecx, eax;
-    unsigned int int_no, err_code;
-    unsigned int eip, cs, eflags;
+    unsigned int edi, esi, ebp, esp;
+    unsigned int ebx, edx, ecx, eax;
+
+    unsigned int int_no;
+    unsigned int err_code;
+
+    unsigned int eip;
+    unsigned int cs;
+    unsigned int eflags;
+
+    /* Present when the interrupted context was Ring 3. */
+    unsigned int useresp;
+    unsigned int ss;
 };
 
 static const char *exc_names[32] = {
