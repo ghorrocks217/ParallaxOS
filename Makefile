@@ -42,8 +42,8 @@ kernel/%.o: kernel/%.cpp
 serial.o: kernel/drivers/serial.c include/drivers/serial.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o linker.ld
-	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o
+kernel.bin: entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o linker.ld
+	$(LD) $(LDFLAGS) -T linker.ld -o kernel.bin entry.o kernel.o serial.o kernel/drivers/ata.o kernel/storage/BlockDevice.o kernel/cpu/gdt.o kernel/cpu/idt.o kernel/cpu/usermode.o kernel/process/syscall.o kernel/process/ProcessManager.o kernel/memory/AddressSpace.o kernel/fs/VFS.o kernel/fs/RamFS.o kernel/fs/FAT16.o kernel/fs/ISO9660.o
 
 kernel/cpu/gdt.o: kernel/cpu/gdt.c include/cpu/gdt.h
 	$(CC) $(CFLAGS) -c kernel/cpu/gdt.c -o kernel/cpu/gdt.o
@@ -55,6 +55,9 @@ kernel/drivers/ata.o: kernel/drivers/ata.c include/drivers/ata.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 kernel/fs/FAT16.o: kernel/fs/FAT16.cpp include/fs/fat16.h include/fs/vfs.h include/storage/block_device.h
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+kernel/fs/ISO9660.o: kernel/fs/ISO9660.cpp include/fs/iso9660.h include/fs/vfs.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 kernel/process/syscall.o: kernel/process/syscall.c include/process/syscall.h
@@ -85,10 +88,11 @@ os.img: boot.bin stage2.bin kernel.bin
 data.img:
 	truncate -s 16M data.img
 
-run: os.img data.img
+run: os.img data.img parallax.iso
 	qemu-system-i386 \
 		-drive file=os.img,format=raw,if=ide,index=0 \
-		-drive file=data.img,format=raw,if=ide,index=1
+		-drive file=data.img,format=raw,if=ide,index=1 \
+		-drive file=parallax.iso,media=cdrom,format=raw,if=ide,index=2
 
 clean:
 	rm -f *.bin *.o kernel/cpu/*.o kernel/process/*.o kernel/memory/*.o kernel/fs/*.o kernel/drivers/*.o kernel/storage/*.o os.img

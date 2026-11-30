@@ -7,7 +7,12 @@ static int ata_block_read(
     unsigned count,
     void *buffer
 ) {
-    return ata_read_sectors(device, lba, count, buffer);
+    return ata_read_sectors(
+        device,
+        lba,
+        count,
+        buffer
+    );
 }
 
 static int ata_block_write(
@@ -16,13 +21,15 @@ static int ata_block_write(
     unsigned count,
     const void *buffer
 ) {
-    return ata_write_sectors(device, lba, count, buffer);
+    return ata_write_sectors(
+        device,
+        lba,
+        count,
+        (void *)buffer
+    );
 }
 
-extern "C" int block_device_get(
-    unsigned index,
-    block_device *out
-) {
+int block_device_get(unsigned index, block_device *out) {
     if (!out)
         return 0;
 

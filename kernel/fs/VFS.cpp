@@ -1,6 +1,10 @@
 #include "fs/vfs.h"
 #include "fs/ramfs.h"
 #include "fs/fat16.h"
+#include "fs/iso9660.h"
+#include "fs/ext2.h"
+
+extern "C" void kprintf(const char *format, ...);
 
 /* Forward declarations for filesystem rename adapters. */
 static int ramfs_driver_rename(
@@ -506,14 +510,33 @@ void vfs_init(void) {
 
     ramfs_init();
 
-    /* RAMFS is the root filesystem. */
     vfs_mount("/", &ramfs_operations, 0);
 
-    /* Mount FAT16 when available. */
     if (fat16_is_mounted()) {
         ramfs_create("/disk", VFS_DIRECTORY);
-
         vfs_mount("/disk", &fat16_operations, 0);
+    }
+
+    if (iso9660_is_mounted()) {
+        kprintf("VFS: ISO9660 detected.\n");
+
+        if (!ramfs_create("/cdrom", VFS_DIRECTORY)) {
+            kprintf("VFS: failed to create /cdrom.\n");
+        } else {
+            kprintf("VFS: created /cdrom.\n");
+
+            if (!vfs_mount(
+                    "/cdrom",
+                    iso9660_get_operations(),
+                    0
+                )) {
+                kprintf("VFS: failed to mount /cdrom.\n");
+            } else {
+                kprintf("VFS: mounted ISO9660 at /cdrom.\n");
+            }
+        }
+    } else {
+        kprintf("VFS: ISO9660 is not mounted.\n");
     }
 }
 
@@ -1156,4 +1179,12 @@ int vfs_move(
     }
 
     return 1;
+}
+
+static int iso9660_driver_rename(
+    void *,
+    const char *,
+    const char *
+) {
+    return 0;
 }

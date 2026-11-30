@@ -1,5 +1,7 @@
 #include "drivers/ata.h"
 
+extern void kprintf(const char *format, ...);
+
 #define PRIMARY_IO    0x1F0
 #define PRIMARY_CTL   0x3F6
 #define SECONDARY_IO  0x170
@@ -188,14 +190,18 @@ static int ata_wait_not_busy(unsigned short io) {
     for (unsigned i = 0; i < 1000000; ++i) {
         unsigned char status = inb(io + ATA_STATUS);
 
-        if (status == 0 || status == 0xFF)
+        /* No device or floating bus. */
+        if (status == 0x00 || status == 0xFF)
             return 0;
+
+        /* BSY must clear before examining other status bits. */
+        if (status & ATA_BSY)
+            continue;
 
         if (status & (ATA_ERR | ATA_DF))
             return 0;
 
-        if (!(status & ATA_BSY))
-            return 1;
+        return 1;
     }
 
     return 0;
@@ -208,10 +214,13 @@ static int ata_wait_data(unsigned short io) {
         if (status == 0 || status == 0xFF)
             return 0;
 
+        if (status & ATA_BSY)
+            continue;
+
         if (status & (ATA_ERR | ATA_DF))
             return 0;
 
-        if (!(status & ATA_BSY) && (status & ATA_DRQ))
+        if (status & ATA_DRQ)
             return 1;
     }
 
@@ -245,6 +254,8 @@ static int ata_validate_request(
     return 1;
 }
 
+
+
 int ata_read_sectors(
     unsigned device,
     unsigned lba,
@@ -254,36 +265,98 @@ int ata_read_sectors(
     ata_device_info *dev;
 
     if (!buffer ||
-        !ata_validate_request(device, lba, count, &dev))
+        !ata_validate_request(device, lba, count, &dev)) {
+        kprintf("ATA READ: invalid request\n");
         return 0;
+    }
 
     unsigned short io = (unsigned short)dev->io_base;
+    unsigned short control = (unsigned short)dev->control_base;
 
-    if (!ata_wait_not_busy(io))
-        return 0;
-
+    /*
+     * Select the device and LBA28 addressing mode.
+     */
     outb(io + ATA_HDDEVSEL,
-         0xE0 | (dev->drive << 4) | ((lba >> 24) & 0x0F));
+         (unsigned char)(
+             0xE0 |
+             (dev->drive << 4) |
+             ((lba >> 24) & 0x0F)
+         ));
 
-    delay_400ns((unsigned short)dev->control_base);
+    delay_400ns(control);
 
+    /*
+     * Check whether the selected device responds.
+     */
+    unsigned char status = inb(io + ATA_STATUS);
+
+    if (status == 0x00 || status == 0xFF) {
+        kprintf("ATA READ: device not responding. status=");
+        kprintf("%x", (unsigned)status);
+        kprintf("\n");
+        return 0;
+    }
+
+    /*
+     * Wait for BSY to clear.
+     */
+    if (!ata_wait_not_busy(io)) {
+        kprintf("ATA READ: device not ready. status=");
+        kprintf("%x", (unsigned)inb(io + ATA_STATUS));
+        kprintf("\n");
+        return 0;
+    }
+
+    /*
+     * Configure the LBA28 request.
+     */
     outb(io + ATA_SECCOUNT, (unsigned char)count);
     outb(io + ATA_LBA0, (unsigned char)lba);
     outb(io + ATA_LBA1, (unsigned char)(lba >> 8));
     outb(io + ATA_LBA2, (unsigned char)(lba >> 16));
+
+    /*
+     * Issue READ SECTORS.
+     */
     outb(io + ATA_COMMAND, ATA_READ_PIO);
 
     unsigned short *destination = (unsigned short *)buffer;
 
+    /*
+     * Read each requested 512-byte sector.
+     */
     for (unsigned sector = 0; sector < count; ++sector) {
-        if (!ata_wait_data(io))
+        if (!ata_wait_data(io)) {
+            kprintf("ATA READ: data request failed. sector=");
+            kprintf("%u", sector);
+            kprintf(" status=");
+            kprintf("%x", (unsigned)inb(io + ATA_STATUS));
+            kprintf(" error=");
+            kprintf("%x", (unsigned)inb(io + ATA_ERROR));
+            kprintf("\n");
             return 0;
+        }
 
-        for (unsigned word = 0; word < 256; ++word)
+        for (unsigned word = 0; word < 256; ++word) {
             *destination++ = inw(io + ATA_DATA);
+        }
+
+        delay_400ns(control);
     }
 
-    return ata_wait_not_busy(io);
+    /*
+     * Wait for the command to finish.
+     */
+    if (!ata_wait_not_busy(io)) {
+        kprintf("ATA READ: completion failed. status=");
+        kprintf("%x", (unsigned)inb(io + ATA_STATUS));
+        kprintf(" error=");
+        kprintf("%x", (unsigned)inb(io + ATA_ERROR));
+        kprintf("\n");
+        return 0;
+    }
+
+    return 1;
 }
 
 int ata_write_sectors(

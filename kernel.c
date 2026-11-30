@@ -10,6 +10,8 @@
 #include "drivers/ata.h"
 #include "storage/block_device.h"
 #include "fs/fat16.h"
+#include "fs/ext2.h"
+#include "fs/iso9660.h"
 
 #define STACK_SIZE 8192
 
@@ -2295,22 +2297,78 @@ static void run_command(char *input) {
 void kmain(void) {
     serial_init();
     ata_init();
+
+    ata_device_info info;
+
+    for (unsigned i = 0; i < ATA_DEVICE_COUNT; ++i) {
+        if (ata_get_device(i, &info)) {
+            kprintf("ATA device ");
+            kprintf("%u", i);
+            kprintf(": sectors=");
+            kprintf("%u", info.sectors);
+            kprintf(" io=");
+            kprintf("%x", info.io_base);
+            kprintf(" drive=");
+            kprintf("%u", info.drive);
+            kprintf("\n");
+        }
+    }
+
     clear();
 
     kputs("ParallaxOS booted. Type 'help' for commands.\n");
 
-    if (fat16_mount(1))
-        kputs("FAT16: mounted IDE device 1.\n");
-    else
-        kputs("FAT16: no valid FAT16 filesystem on IDE device 1.\n");
+    /*
+     * Detect available IDE devices.
+     */
+    kprintf("IDE devices:\n");
 
-    gdt_init();                     /* own the GDT before anything else relies on segments */
+    for (unsigned i = 0; i < 4; ++i) {
+        ata_device_info info;
+
+        if (ata_get_device(i, &info)) {
+            kprintf(
+                "IDE %u: %s, %u sectors\n",
+                i,
+                info.model,
+                info.sectors
+            );
+        }
+    }
+
+    /*
+     * Mount FAT16.
+     */
+    if (fat16_mount(1)) {
+        kputs("FAT16: mounted IDE device 1.\n");
+    } else {
+        kputs("FAT16: failed to mount IDE device 1.\n");
+    }
+
+    /*
+     * Mount ISO9660.
+     */
+    if (iso9660_mount(2)) {
+        kputs("ISO9660: mounted IDE device 2.\n");
+    } else {
+        kputs("ISO9660: failed to mount IDE device 2.\n");
+    }
+
+    /*
+     * Initialize CPU and memory subsystems.
+     */
+    gdt_init();
     pic_remap();
     idt_init();
     pmm_init();
     vmm_init();
     timer_init();
     process_manager_init();
+
+    /*
+     * Initialize VFS after the filesystems
+     * have been mounted.
+     */
     vfs_init();
 
     /* The code we're running right now becomes task 0 */
