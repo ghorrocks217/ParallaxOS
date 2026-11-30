@@ -108,15 +108,23 @@ ISR_NOERR 46
 ISR_NOERR 47
 ISR_NOERR 128
 
+
 isr_common:
     pusha
     cld
+
     push esp
     call isr_handler
     add esp, 4
+
+    ; isr_handler returns the frame we should restore.
+    ; It may be the original frame or another process's frame.
+    mov esp, eax
+
     popa
     add esp, 8
-    iret
+    iretd
+
 
 section .rodata
 isr_table:

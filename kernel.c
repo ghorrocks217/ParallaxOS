@@ -1244,7 +1244,8 @@ int copy_user_string(char *dst, unsigned src, unsigned capacity) {
 }
 
 /* ---------- interrupt dispatch ---------- */
-void isr_handler(struct regs *r) {
+
+struct regs *isr_handler(struct regs *r) {
     if (r->int_no == 128) {
         int result = syscall_handler(
             r->eax,
@@ -1258,52 +1259,84 @@ void isr_handler(struct regs *r) {
                 panic("invalid process exit request");
             }
 
-            /* Stop using the process's page directory. */
             paging_switch_directory(address_space_kernel_directory());
-
-            /* Restore the kernel's normal privilege-transition stack. */
             tss_set_stack(0x90000u);
 
-            /*
-             * This restores the original kernel stack saved by
-             * enter_user_mode(), returning to user_mode_test().
-             */
             leave_user_mode();
         }
 
         r->eax = (unsigned)result;
-        return;
+        return r;
     }
+
     if (r->int_no >= 32) {
         if (r->int_no == 32) {
             ticks++;
-            pic_eoi(32);            /* EOI first: we may not come back here for a while */
+            pic_eoi(32);
             schedule();
-            return;
+            return r;
         }
-        /* spurious IRQ7/IRQ15 get no EOI (IRQ15 still needs one for the master) */
-        if ((r->int_no == 39 || r->int_no == 47) && pic_is_spurious(r->int_no)) {
-            if (r->int_no == 47) outb(0x20, 0x20);
-            return;
+
+        if ((r->int_no == 39 || r->int_no == 47) &&
+            pic_is_spurious(r->int_no)) {
+            if (r->int_no == 47)
+                outb(0x20, 0x20);
+
+            return r;
         }
-        if (r->int_no == 33) keyboard_handler();
+
+        if (r->int_no == 33)
+            keyboard_handler();
+
         pic_eoi(r->int_no);
-        return;
+        return r;
     }
 
     color = 0x4F;
-    kprintf("\n*** EXCEPTION %d: %s ***\n", r->int_no, exc_names[r->int_no]);
+
+    kprintf(
+        "\n*** EXCEPTION %d: %s ***\n",
+        r->int_no,
+        exc_names[r->int_no]
+    );
+
     if (r->int_no == 14) {
         unsigned cr2;
+
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-        kprintf("Faulting address: %x  (%s, %s)\n", cr2,
-                (r->err_code & 1) ? "protection violation" : "page not present",
-                (r->err_code & 2) ? "write" : "read");
+
+        kprintf(
+            "Faulting address: %x  (%s, %s)\n",
+            cr2,
+            (r->err_code & 1)
+                ? "protection violation"
+                : "page not present",
+            (r->err_code & 2)
+                ? "write"
+                : "read"
+        );
     }
-    kprintf("EIP=%x  CS=%x  EFLAGS=%x  ERR=%x\n",
-            r->eip, r->cs, r->eflags, r->err_code);
-    kprintf("EAX=%x EBX=%x ECX=%x EDX=%x\n", r->eax, r->ebx, r->ecx, r->edx);
-    for (;;) __asm__ volatile("cli; hlt");
+
+    kprintf(
+        "EIP=%x  CS=%x  EFLAGS=%x  ERR=%x\n",
+        r->eip,
+        r->cs,
+        r->eflags,
+        r->err_code
+    );
+
+    kprintf(
+        "EAX=%x EBX=%x ECX=%x EDX=%x\n",
+        r->eax,
+        r->ebx,
+        r->ecx,
+        r->edx
+    );
+
+    for (;;)
+        __asm__ volatile("cli; hlt");
+
+    return r;
 }
 
 /* ---------- filesystem shell support ---------- */
